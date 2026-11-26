@@ -81,6 +81,23 @@ model:
 For manifest version 1.1+, pass `observation_history=model.manifest.observation_history` explicitly to `PolicySource`; omission disables collection.
 Declare the history formatter before policy preprocessing; callbacks must accept frame tuples, and remote inference does not support them.
 
+### Relative joint actions
+
+Place `absolute_actions` **after** denormalization when a model predicts offsets from its input joint state:
+
+```yaml
+postprocessors:
+  - type: denormalize
+    artifact: stats.safetensors
+  - type: absolute_actions
+    relative_mask: [true, false]
+```
+
+`relative_mask` follows the action and state vector order. `true` adds the same raw joint position to every
+step in the chunk; `false` leaves the denormalized output unchanged (for example, gripper targets). Runtime
+passes a snapshot of the `state` array from the current inference request, taken before preprocessing.
+The resulting `action` chunk contains absolute targets and needs no conversion by the robot driver.
+
 ## Hardware
 
 ```yaml

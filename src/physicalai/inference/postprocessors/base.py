@@ -47,3 +47,16 @@ class Postprocessor(ABC):
     def __repr__(self) -> str:
         """Return string representation of the postprocessor."""
         return f"{self.__class__.__name__}()"
+
+
+class StatePostprocessor(Postprocessor):
+    """Postprocessor that also consumes the request's state before preprocessing."""
+
+    @abstractmethod
+    def __call__(
+        self,
+        outputs: dict[str, np.ndarray],
+        *,
+        state: np.ndarray | None = None,
+    ) -> dict[str, np.ndarray]:
+        """Transform outputs using the raw state from the same request."""

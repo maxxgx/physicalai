@@ -26,10 +26,11 @@ from physicalai.inference.constants import (
     RTC_EXECUTION_HORIZON,
     RTC_INFERENCE_DELAY,
     RTC_MAX_GUIDANCE_WEIGHT,
+    STATE,
 )
 from physicalai.inference.data.features import InferenceFeature, InferenceFeatureType
 from physicalai.inference.manifest import ComponentSpec, Manifest
-from physicalai.inference.postprocessors.base import Postprocessor
+from physicalai.inference.postprocessors.base import Postprocessor, StatePostprocessor
 from physicalai.inference.preprocessors.base import Preprocessor
 from physicalai.inference.runners import get_runner
 from physicalai.inference.utils._hub import download_from_hub  # noqa: PLC2701
@@ -385,6 +386,9 @@ class InferenceModel:
 
         Returns:
             Model outputs after runner execution and postprocessing.
+
+        Raises:
+            ValueError: If a state-dependent postprocessor is configured but raw state is missing.
         """
         inputs = self._add_rtc_first_chunk_inputs(inputs)
         for callback in self.callbacks:
@@ -393,6 +397,14 @@ class InferenceModel:
                 inputs = modified
 
         inputs = self._order_cameras(inputs)
+        raw_state = None
+        if any(isinstance(processor, StatePostprocessor) for processor in self.postprocessors):
+            state = inputs.get(STATE)
+            if not isinstance(state, np.ndarray):
+                msg = "State-dependent postprocessing requires a raw 'state' array"
+                raise ValueError(msg)
+            raw_state = state.copy()
+
         for preprocessor in self.preprocessors:
             inputs = preprocessor(inputs)
 
@@ -400,7 +412,10 @@ class InferenceModel:
         outputs = self.runner.run(self.adapter, prepared)
 
         for postprocessor in self.postprocessors:
-            outputs = postprocessor(outputs)
+            if isinstance(postprocessor, StatePostprocessor):
+                outputs = postprocessor(outputs, state=raw_state)
+            else:
+                outputs = postprocessor(outputs)
 
         for callback in self.callbacks:
             modified = callback.on_predict_end(outputs)

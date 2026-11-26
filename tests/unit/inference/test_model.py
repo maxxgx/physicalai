@@ -945,6 +945,34 @@ class TestPipelineWiring:
             assert [int(frame.flat[0]) for frame in adapter_inputs[key]] == [0, 2, 4]
         assert inputs["task"] == ["current task"]
 
+    def test_absolute_actions_uses_raw_state_from_the_same_request(
+        self, mock_export_dir_no_queue: Path, mock_adapter: MagicMock,
+    ) -> None:
+        """The restored chunk uses raw state even if a preprocessor mutates it."""
+
+        class InPlaceNormalize(Preprocessor):
+            def __call__(self, inputs: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+                inputs["state"][:] = 0
+                return inputs
+
+        manifest_path = mock_export_dir_no_queue / "manifest.json"
+        manifest = Manifest.load(manifest_path)
+        manifest.model.postprocessors.extend([
+            ComponentSpec(type="denormalize", stats={"action": {"mean": [1, 2], "std": [2, 2]}}),
+            ComponentSpec(type="absolute_actions", relative_mask=[True, False]),
+        ])
+        manifest.save(manifest_path)
+        mock_adapter.input_names = ["state"]
+        mock_adapter.predict.return_value = {"action": np.array([[[0.5, 0.0], [1.5, 0.5]]])}
+        with patch("physicalai.inference.model.get_adapter", return_value=mock_adapter):
+            model = InferenceModel(mock_export_dir_no_queue, preprocessors=[InPlaceNormalize()])
+            first = model.predict_action_chunk({"state": np.array([[10., 50.]])})
+            second = model.predict_action_chunk({"state": np.array([[20., 60.]])})
+            np.testing.assert_array_equal(first, [[12, 2], [14, 3]])
+            np.testing.assert_array_equal(second, [[22, 2], [24, 3]])
+            with pytest.raises(ValueError, match="requires a raw 'state'"):
+                model.predict_action_chunk({})
+
     def test_empty_processors_is_noop(
         self,
         mock_export_dir_no_queue: Path,

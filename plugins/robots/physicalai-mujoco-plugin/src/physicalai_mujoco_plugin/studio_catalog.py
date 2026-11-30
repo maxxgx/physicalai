@@ -24,13 +24,14 @@ read from its model file (without compiling it) when Studio first lists the 3D m
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import re
 import shlex
 import sys
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit
 
 from loguru import logger
@@ -48,7 +49,7 @@ from physicalai_studio_plugin import (
     robot_field_ui,
 )
 from physicalai_studio_plugin.autopilot import loopback_root
-from pydantic import BaseModel, Field, create_model
+from pydantic import BaseModel, Field, create_model, model_validator
 
 from physicalai.config import export_config
 from physicalai.robot.errors import RobotTransportError
@@ -76,7 +77,13 @@ from physicalai_mujoco_plugin.studio_urdf import (
     package_name,
     public_names,
 )
-from physicalai_mujoco_plugin.virtual_leader import DEFAULT_HTTP_PORT, MuJoCoVirtualLeader
+from physicalai_mujoco_plugin.virtual_leader import (
+    DEFAULT_HEADSET_LEADER_NAME,
+    DEFAULT_HEADSET_LEADER_PORT,
+    DEFAULT_HTTP_PORT,
+    MuJoCoHeadsetLeader,
+    MuJoCoVirtualLeader,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -691,6 +698,213 @@ async def _build_virtual_leader(
     return MuJoCoVirtualLeader(http_port=validated.http_port)
 
 
+HeadsetTwin = Literal[
+    "so101", "rebot_b601", "trossen_wxai", "openarm", "openarm_physicalai", "franka_fr3", "franka_duo"
+]
+"""The twin profiles a headset leader can lead the real robot of: their joints and frames are the real drivers'."""
+HEADSET_BIMANUAL_TWINS = frozenset({"so101", "rebot_b601", "trossen_wxai"})
+"""The one-arm twins that also come as two arms, ``left_`` and ``right_``."""
+HEADSET_SCENE = SimulationScene(
+    id="hand-tracker",
+    display_name="Controllers as hand trackers",
+    description="Hold a grip to move that arm's gripper; the headset can hang around your neck, facing the arm",
+)
+
+
+class MuJoCoHeadsetLeaderPayload(BaseModel):
+    """A headset leader (``physicalai-mujoco headset``) on this machine: the robot it leads and its address."""
+
+    profile: HeadsetTwin = Field(
+        default="so101", description="The real robot it leads, by its MuJoCo twin (the joints and frame it solves for)"
+    )
+    bimanual: bool = Field(default=False, description="Two arms, left_ and right_ (SO-101, reBot B601, WidowX AI)")
+    name: str = Field(
+        default=DEFAULT_HEADSET_LEADER_NAME,
+        min_length=1,
+        description="Name the running headset leader answers with (its --name)",
+    )
+    http_url: str = Field(
+        default=f"http://127.0.0.1:{DEFAULT_HEADSET_LEADER_PORT}",
+        description="Address of the running headset leader on this machine (its --http-port)",
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _from_http_port(cls, data: Any) -> Any:  # noqa: ANN401 - pydantic's raw input
+        """Read a payload saved with ``http_port`` (before ``http_url``) as the same address.
+
+        Returns:
+            The input, with ``http_url`` in place of ``http_port``.
+        """
+        if isinstance(data, dict) and "http_port" in data and "http_url" not in data:
+            data = {**data, "http_url": f"http://127.0.0.1:{data['http_port']}"}
+            data.pop("http_port")
+        return data
+
+    @model_validator(mode="after")
+    def _check_arms(self) -> MuJoCoHeadsetLeaderPayload:
+        if self.bimanual and self.profile not in HEADSET_BIMANUAL_TWINS:
+            msg = f"{self.profile} has no two-arm twin; bimanual works with {', '.join(sorted(HEADSET_BIMANUAL_TWINS))}"
+            raise ValueError(msg)
+        return self
+
+    @property
+    def http_port(self) -> int:
+        """The port of ``http_url``.
+
+        Raises:
+            ValueError: If ``http_url`` is not on this machine or its port is not a number.
+        """
+        host, port = _http_address(self.http_url)
+        if host not in {"127.0.0.1", "localhost", "::1"}:
+            msg = f"The headset leader runs on this machine; got {self.http_url!r}"
+            raise ValueError(msg)
+        return port
+
+
+def _headset_payload(payload: Any) -> MuJoCoHeadsetLeaderPayload:  # noqa: ANN401 - Studio may pass a raw payload
+    return (
+        payload
+        if isinstance(payload, MuJoCoHeadsetLeaderPayload)
+        else MuJoCoHeadsetLeaderPayload.model_validate(payload)
+    )
+
+
+def _headset_options(payload: MuJoCoHeadsetLeaderPayload) -> list[str]:
+    return ["--profile", payload.profile, *(["--bimanual"] if payload.bimanual else []), f"--name={payload.name}"]
+
+
+def headset_leader_argv(*, scene: str, payload: Any, seed: int | None) -> list[str]:  # noqa: ANN401
+    """Return the command line Studio runs to start and supervise a headset leader for *payload*.
+
+    ``python -m physicalai_mujoco_plugin headset`` in Studio's interpreter, with JSON startup events,
+    shutdown on stdin end of file and the dashboard themed for embedding. Studio's endpoint keeps the
+    payload's port when it is free; the dashboard takes a free one.
+
+    Returns:
+        The argv, ``sys.executable`` first.
+    """
+    _ = scene, seed
+    validated = _headset_payload(payload)
+    return [
+        sys.executable,
+        "-m",
+        "physicalai_mujoco_plugin",
+        "headset",
+        *_headset_options(validated),
+        "--status-json",
+        "--exit-with-parent",
+        "--http-port",
+        str(validated.http_port),
+        "--http-port-fallback",
+        "--dashboard-port",
+        "0",
+        "--dashboard-theme",
+        "studio",
+    ]
+
+
+def headset_leader_standalone_argv(*, scene: str, payload: Any, seed: int | None) -> list[str]:  # noqa: ANN401
+    """Return the command a user runs to start the headset leader for *payload* in a terminal.
+
+    Returns:
+        The argv, ``physicalai-mujoco`` first, at the payload's port.
+    """
+    _ = scene, seed
+    validated = _headset_payload(payload)
+    return ["physicalai-mujoco", "headset", *_headset_options(validated), "--http-port", str(validated.http_port)]
+
+
+def headset_leader_launch() -> SimulationLaunch[MuJoCoHeadsetLeaderPayload]:
+    """Return how Studio starts a headset leader: as a simulation, but called a VR leader, with no cameras.
+
+    One "scene" (nothing to choose) and no seed.
+
+    Returns:
+        The launch.
+    """
+    return SimulationLaunch[MuJoCoHeadsetLeaderPayload](
+        scenes=(HEADSET_SCENE,),
+        default_scene=HEADSET_SCENE.id,
+        payload_owner_name=lambda payload: _headset_payload(payload).name,
+        build_payload_argv=headset_leader_argv,
+        labels=("real robot",),
+        build_standalone_argv=headset_leader_standalone_argv,
+        **launch_options(SimulationLaunch, noun="VR leader", cameras=False),
+    )
+
+
+def launch_options(launch_type: type, **options: Any) -> dict[str, Any]:  # noqa: ANN401 - passed on as they are
+    """Return the *options* that *launch_type* (``SimulationLaunch``) takes.
+
+    ``noun`` and ``cameras`` came after physicalai-studio-plugin 0.5.0: with an older release the
+    headset leader still starts from Studio, which then calls it a simulation.
+
+    Returns:
+        The options the installed release knows.
+    """
+    known = (
+        {field.name for field in dataclasses.fields(launch_type)} if dataclasses.is_dataclass(launch_type) else set()
+    )
+    return {name: value for name, value in options.items() if name in known}
+
+
+def _check_headset_leader_online(http_port: int) -> bool:
+    leader = MuJoCoHeadsetLeader(http_port=http_port, timeout_s=1.0)
+    try:
+        leader.connect()
+    except ConnectionError:
+        return False
+    leader.disconnect()
+    return True
+
+
+class MuJoCoHeadsetLeaderProbe(RobotProbe[MuJoCoHeadsetLeaderPayload]):
+    """Check that a headset leader answers at its address."""
+
+    async def discover(self, manager: PortScanner) -> list[SerialPortInfo]:
+        """Return no serial devices: the leader is a process on this machine."""
+        _ = self, manager
+        await asyncio.sleep(0)
+        return []
+
+    async def identify(
+        self,
+        payload: MuJoCoHeadsetLeaderPayload,
+        manager: PortScanner | None = None,
+        joint: str | None = None,
+    ) -> None:
+        """Perform no visual identification for the headset leader."""
+        _ = self, payload, manager, joint
+
+    async def is_online(
+        self,
+        payload: MuJoCoHeadsetLeaderPayload,
+        manager: PortScanner | None = None,
+    ) -> bool:
+        """Return whether the headset leader answers at its address."""
+        _ = self, manager
+        try:
+            port = _headset_payload(payload).http_port
+        except ValueError:
+            return False
+        return await asyncio.to_thread(_check_headset_leader_online, port)
+
+
+async def _build_headset_leader(
+    robot: PayloadContainer[MuJoCoHeadsetLeaderPayload],
+    factory: CatalogRobotFactory,
+) -> PhysicalAIRobot:
+    _ = factory
+    await asyncio.sleep(0)
+    payload = _headset_payload(robot.payload)
+    return MuJoCoHeadsetLeader(
+        http_port=payload.http_port,
+        follower_unit=PROFILES[payload.profile].default_unit,
+        expect={"service": payload.name, "profile": payload.profile, "bimanual": payload.bimanual},
+    )
+
+
 @export_config(class_path="physicalai_mujoco_plugin.studio_catalog._SharedMuJoCoRobot")
 class _SharedMuJoCoRobot:
     """A Studio robot attached to a running simulation owner, of any profile and arm layout.
@@ -810,10 +1024,10 @@ def _follower_definition(entry: CatalogEntry) -> RobotCatalogDefinition:
 
 
 def _definitions() -> list[RobotCatalogDefinition]:
-    """Return the generated follower entries, with the virtual leader after the SO-101's.
+    """Return the generated follower entries, with the virtual and headset leaders after the SO-101's.
 
     Returns:
-        The SO-101 followers, the virtual leader, then every other profile's followers.
+        The SO-101 followers, the virtual leader, the headset leader, then every other profile's followers.
     """
     entries = list_catalog_entries()
     so101 = [_follower_definition(entry) for entry in entries if entry.profile is SO101_PROFILE]
@@ -827,7 +1041,17 @@ def _definitions() -> list[RobotCatalogDefinition]:
         asset=None,  # it leads any profile; the follower's entry shows the arm
         probe=MuJoCoVirtualLeaderProbe(),
     )
-    return [*so101, leader, *others]
+    headset = RobotCatalogDefinition(
+        type="MuJoCo_Headset_Leader",
+        display_name="Headset Leader (VR controllers)",
+        role="leader",
+        robot_builder=_build_headset_leader,
+        robot_payload=MuJoCoHeadsetLeaderPayload,
+        asset=None,  # it leads real arms of any twin profile; the follower's entry shows the arm
+        probe=MuJoCoHeadsetLeaderProbe(),
+        simulation=headset_leader_launch(),
+    )
+    return [*so101, leader, headset, *others]
 
 
 def _assert_payload_model_resolvable(model: type[BaseModel]) -> None:

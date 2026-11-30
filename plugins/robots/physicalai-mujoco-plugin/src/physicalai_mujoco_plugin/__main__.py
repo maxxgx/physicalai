@@ -51,6 +51,8 @@ from physicalai_mujoco_plugin.viewer import ViewerTheme
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
 
+    from physicalai_mujoco_plugin.teleop import HeadsetOptions
+
 _CLI_NAME = "physicalai-mujoco"
 _MAX_PORT = 65535
 _START_PATTERNS = (f"{_CLI_NAME} start", "physicalai_mujoco_plugin start")
@@ -296,6 +298,15 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     start.add_argument(
+        "--xr-port",
+        type=_port_number,
+        default=None,
+        help=(
+            "Serve the headset teleoperation page (Meta Quest, WebXR) over HTTPS on this port, on the "
+            "local network; open the logged address in the headset's browser (default: off)"
+        ),
+    )
+    start.add_argument(
         "--no-http",
         action="store_true",
         default=False,
@@ -313,6 +324,7 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
 
+    _add_headset_parser(sub)
     sub.add_parser("profiles", help="List registered robot profiles")
     sub.add_parser("prefetch", help="Download the supported robot models (MuJoCo Menagerie, OpenArm)")
 
@@ -605,6 +617,7 @@ def _run_start(args: argparse.Namespace, status: _StatusWriter) -> None:  # noqa
         exit_with_pid=os.getpid() if args.exit_with_parent else None,
         grip_force_n=args.grip_force,
         http_fallback_port=http_fallback_port,
+        xr_port=args.xr_port,
     )
 
     shared = SharedRobot.from_config(
@@ -1427,6 +1440,197 @@ def _prefetch() -> None:
         logger.info("{} model ready at {}", profile.name, path)
 
 
+def _add_headset_parser(sub: argparse._SubParsersAction) -> None:  # type: ignore[type-arg]
+    from physicalai_mujoco_plugin.headset_leader import (  # noqa: PLC0415
+        DEFAULT_DASHBOARD_PORT,
+        DEFAULT_JOINT_SPEED_DEG_S,
+        DEFAULT_LEADER_NAME,
+        DEFAULT_LEADER_PORT,
+        DEFAULT_STICK_ROLL_DEG_S,
+        DEFAULT_XR_PORT,
+    )
+
+    headset = sub.add_parser(
+        "headset",
+        help="Drive a real arm from VR controllers: a leader for Physical AI Studio, the headset as a hand tracker",
+    )
+    headset.add_argument(
+        "--profile", required=True, help="The real arm's twin profile, e.g. rebot_b601 or trossen_wxai"
+    )
+    headset.add_argument(
+        "--bimanual", action="store_true", help="Two arms, left_* and right_*: each controller drives its own"
+    )
+    headset.add_argument("--scene", default=None, help="Scene the arms face into (default: the profile's default)")
+    headset.add_argument(
+        "--xr-port",
+        type=_port_number,
+        default=DEFAULT_XR_PORT,
+        help=f"HTTPS port of the headset's page (default: {DEFAULT_XR_PORT})",
+    )
+    headset.add_argument(
+        "--http-port",
+        type=_port_number,
+        default=DEFAULT_LEADER_PORT,
+        help=f"Loopback port Studio's Headset Leader reads (default: {DEFAULT_LEADER_PORT})",
+    )
+    headset.add_argument(
+        "--dashboard-port",
+        type=_port_number,
+        default=DEFAULT_DASHBOARD_PORT,
+        help=f"Port of the dashboard (default: {DEFAULT_DASHBOARD_PORT}); 0 for a free one",
+    )
+    headset.add_argument("--no-dashboard", action="store_true", help="Serve no dashboard")
+    headset.add_argument("--dashboard-host", default="127.0.0.1", help="Address of the dashboard (default: 127.0.0.1)")
+    headset.add_argument(
+        "--max-joint-speed",
+        type=float,
+        default=DEFAULT_JOINT_SPEED_DEG_S,
+        help=f"Fastest a joint target moves, deg/s (default: {DEFAULT_JOINT_SPEED_DEG_S:g})",
+    )
+    headset.add_argument(
+        "--motion-scale", type=float, default=1.0, help="Gripper metres per controller metre (default: 1)"
+    )
+    headset.add_argument(
+        "--facing",
+        type=float,
+        default=None,
+        help="Heading the operator faces, degrees in the robot's frame (0: the way the arm faces; 180: facing the arm)",
+    )
+    headset.add_argument(
+        "--name",
+        default=DEFAULT_LEADER_NAME,
+        help=f"Name the leader answers GET / with, which Studio checks (default: {DEFAULT_LEADER_NAME})",
+    )
+    headset.add_argument(
+        "--http-port-fallback",
+        action="store_true",
+        help="Take a free port when --http-port is taken; the log and the ready event give the port in use",
+    )
+    headset.add_argument(
+        "--dashboard-theme",
+        choices=("default", "studio"),
+        default="default",
+        help="studio: a dark dashboard without viser's share button, for embedding in Studio",
+    )
+    headset.add_argument(
+        "--no-adb",
+        action="store_true",
+        help=(
+            "Leave a headset on USB alone; by default the leader forwards the page's port to it with adb, "
+            "keeps tracking on with it off the face, and opens the page in its browser"
+        ),
+    )
+    headset.add_argument(
+        "--status-json",
+        action="store_true",
+        help='Print startup events as JSON lines on stdout: a phase, then "ready" (its addresses) or "error"',
+    )
+    headset.add_argument(
+        "--exit-with-parent",
+        action="store_true",
+        help="Stop when stdin reaches end of file, as when a supervising parent process exits",
+    )
+    headset.add_argument(
+        "--record",
+        default=os.environ.get("PHYSICALAI_HEADSET_RECORD") or None,
+        help=(
+            "Append every tick to this JSON lines file and show the tuning knobs on the dashboard "
+            "(default: $PHYSICALAI_HEADSET_RECORD); replay it with "
+            "python -m physicalai_mujoco_plugin.headset_tuning replay FILE --sweep"
+        ),
+    )
+    headset.add_argument(
+        "--stick-roll-speed",
+        type=float,
+        default=DEFAULT_STICK_ROLL_DEG_S,
+        help=(
+            "How fast a thumbstick pushed sideways turns the held gripper about the wrist, deg/s "
+            f"(default: {DEFAULT_STICK_ROLL_DEG_S:g}); 0 turns it off"
+        ),
+    )
+
+
+def headset_options(args: argparse.Namespace) -> HeadsetOptions:
+    """Return the ``headset`` command's teleoperation options: a real arm's, tuned by *args*.
+
+    Returns:
+        Tool point only, the gripper taken over gently, a stop on letting go and the arm's own
+        posture kept, at the speeds asked.
+    """
+    import math  # noqa: PLC0415
+
+    from physicalai_mujoco_plugin.teleop import HeadsetOptions  # noqa: PLC0415
+
+    return HeadsetOptions(
+        joint_grabs=False,
+        joint_speed=math.radians(args.max_joint_speed),
+        motion_scale=args.motion_scale,
+        gripper_takeover=True,
+        facing=None if args.facing is None else math.radians(args.facing),
+        stick_roll_speed=math.radians(args.stick_roll_speed),
+        stop_on_release=True,
+        hold_posture=True,
+    )
+
+
+def _headset(args: argparse.Namespace) -> None:
+    """Run the headset leader until interrupted (or, with ``--exit-with-parent``, until stdin closes)."""
+    import signal  # noqa: PLC0415
+
+    from physicalai_mujoco_plugin.headset_leader import HeadsetLeader  # noqa: PLC0415
+
+    status = _StatusWriter(enabled=args.status_json)
+    done = threading.Event()
+    if args.exit_with_parent:
+        _shut_down_on_stdin_eof(done)
+    with status.reporting_failures():
+        if not args.max_joint_speed > 0 or not args.motion_scale > 0 or not args.stick_roll_speed >= 0:
+            logger.error("--max-joint-speed and --motion-scale must be positive, --stick-roll-speed not negative")
+            sys.exit(2)
+        options = headset_options(args)
+        leader = HeadsetLeader(
+            args.profile,
+            bimanual=args.bimanual,
+            scene=args.scene,
+            options=options,
+            xr_port=args.xr_port,
+            http_port=args.http_port,
+            dashboard_port=None if args.no_dashboard else args.dashboard_port,
+            dashboard_host=args.dashboard_host,
+            name=args.name,
+            http_port_fallback=args.http_port_fallback,
+            dashboard_theme=args.dashboard_theme,
+            adb=not args.no_adb,
+            record=args.record,
+        )
+        status.phase("load")
+        try:
+            leader.start()
+        except (ValueError, OSError) as exc:
+            leader.stop()
+            logger.error("{}", exc)
+            sys.exit(1)
+    status.emit(
+        "ready",
+        name=args.name,
+        pid=os.getpid(),
+        profile=args.profile,
+        bimanual=args.bimanual,
+        http_url=leader.http_url,
+        viewer_url=leader.dashboard_url,
+        headset_url=leader.adb.url if leader.adb is not None else None,
+        cameras=[],
+    )
+    signal.signal(signal.SIGTERM, lambda *_: done.set())
+    logger.info("Press Ctrl+C to stop the headset leader")
+    try:
+        done.wait()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        leader.stop()
+
+
 def _profiles() -> None:
     """Print the hand-written profiles; any other Menagerie model name loads as an unsupported profile."""
     from physicalai_mujoco_plugin.scene_registry import supported_arm_counts  # noqa: PLC0415
@@ -1452,6 +1656,8 @@ def main() -> None:
 
     if args.command == "start":
         _start(args)
+    elif args.command == "headset":
+        _headset(args)
     elif args.command == "profiles":
         _profiles()
     elif args.command == "prefetch":

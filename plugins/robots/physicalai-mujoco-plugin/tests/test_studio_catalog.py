@@ -8,9 +8,9 @@ import numpy as np
 from physicalai.config import Config
 from physicalai.robot.errors import RobotNotConnectedError, RobotProtocolMismatch, RobotTransportError
 from physicalai.robot.transport import RobotOwnerConfig, SharedRobot
-from physicalai_studio_plugin import SimulationScene
+from physicalai_studio_plugin import SimulationLaunch, SimulationScene
 
-from physicalai_mujoco_plugin.virtual_leader import MuJoCoVirtualLeader
+from physicalai_mujoco_plugin.virtual_leader import MuJoCoHeadsetLeader, MuJoCoVirtualLeader
 from physicalai_mujoco_plugin.constants import (
     BIMANUAL_SO101_JOINT_ORDER,
     DEFAULT_BIMANUAL_MUJOCO_OWNER_NAME,
@@ -23,6 +23,7 @@ from physicalai_mujoco_plugin.profiles import PROFILES, SO101_PROFILE
 from physicalai_mujoco_plugin.scene_registry import check_arm_count, get_scene
 from physicalai_mujoco_plugin.studio_catalog import (
     CatalogEntry,
+    MuJoCoHeadsetLeaderPayload,
     MuJoCoRobotProbe,
     MuJoCoVirtualLeaderPayload,
     MuJoCoSO101BimanualPayload,
@@ -87,8 +88,8 @@ class TestMuJoCoSO101BimanualPayload:
 class TestDefinitions:
     def test_definitions_return_list(self) -> None:
         defs = _definitions()
-        assert [d.role for d in defs[:3]] == ["follower", "follower", "leader"]
-        assert {d.role for d in defs[3:]} == {"follower"}
+        assert [d.role for d in defs[:4]] == ["follower", "follower", "leader", "leader"]
+        assert {d.role for d in defs[4:]} == {"follower"}
 
     def test_definition_contents(self) -> None:
         defs = _definitions()
@@ -181,7 +182,9 @@ class TestSharedRobotAdapter:
         assert robot.joint_names == list(BIMANUAL_SO101_JOINT_ORDER)
 
     def test_exports_attach_only_shared_robot_recipe(self) -> None:
-        robot = _SharedMuJoCoRobot(SharedRobot.attach(DEFAULT_MUJOCO_OWNER_NAME, connect_timeout=5.0), SO101_JOINT_ORDER)
+        robot = _SharedMuJoCoRobot(
+            SharedRobot.attach(DEFAULT_MUJOCO_OWNER_NAME, connect_timeout=5.0), SO101_JOINT_ORDER
+        )
 
         assert Config.from_instance(robot) == {
             "class_path": "physicalai_mujoco_plugin.studio_catalog._SharedMuJoCoRobot",
@@ -444,7 +447,7 @@ class TestRegistration:
     def test_register_called(self) -> None:
         registry = MagicMock()
         register_physicalai_studio_plugin(registry)
-        assert registry.register_robot.call_count == len(list_catalog_entries()) + 1  # + virtual leader
+        assert registry.register_robot.call_count == len(list_catalog_entries()) + 2  # + virtual and headset leaders
 
 
 class TestVirtualLeaderDefinition:
@@ -483,6 +486,96 @@ class TestVirtualLeaderDefinition:
         assert await probe.is_online(MuJoCoVirtualLeaderPayload(http_port=1)) is False
 
 
+class TestHeadsetLeaderDefinition:
+    def test_definition_contents(self) -> None:
+        definition = _definitions()[3]
+        assert definition.type == "MuJoCo_Headset_Leader"
+        assert definition.role == "leader"
+        assert definition.robot_payload is MuJoCoHeadsetLeaderPayload
+        assert definition.asset is None  # leads any twin profile's real arm
+        assert MuJoCoHeadsetLeaderPayload().http_port == 8097
+
+    @pytest.mark.anyio
+    async def test_builder_exports_a_leader_recipe(self) -> None:
+        robot = await _definitions()[3].robot_builder(MagicMock(payload={"http_port": 8124}), MagicMock())
+        built = RobotOwnerConfig(name="studio-leader", robot=Config.from_instance(robot)).build()
+        assert isinstance(built, MuJoCoHeadsetLeader)
+        assert (built.http_port, built.host) == (8124, "127.0.0.1")
+        assert built.follower_unit == "normalized"  # the SO-101 twin's: Studio refuses a follower in degrees
+        assert callable(built.observe_follower)  # Studio's teleop passes it the follower's joints
+
+    @pytest.mark.anyio
+    async def test_probe_reports_offline_without_a_headset_leader(self) -> None:
+        probe = _definitions()[3].probe
+        assert probe is not None
+        assert await probe.is_online(MuJoCoHeadsetLeaderPayload(http_port=1)) is False
+        assert await probe.is_online(MuJoCoHeadsetLeaderPayload(http_url="http://10.0.0.2:8097")) is False
+
+    def test_the_payload_names_the_robot_and_reads_saved_ports(self) -> None:
+        payload = MuJoCoHeadsetLeaderPayload()
+        assert (payload.profile, payload.bimanual, payload.name) == ("so101", False, "headset-leader")
+        assert payload.http_url == "http://127.0.0.1:8097"
+        saved = MuJoCoHeadsetLeaderPayload.model_validate({"http_port": 8124})  # saved before http_url
+        assert (saved.http_url, saved.http_port) == ("http://127.0.0.1:8124", 8124)
+        assert MuJoCoHeadsetLeaderPayload(profile="rebot_b601", bimanual=True).bimanual
+        with pytest.raises(ValueError, match="no two-arm twin"):
+            MuJoCoHeadsetLeaderPayload(profile="openarm", bimanual=True)  # two arms already
+        with pytest.raises(ValueError, match="this machine"):
+            _ = MuJoCoHeadsetLeaderPayload(http_url="http://10.0.0.2:8097").http_port
+
+    def test_studio_starts_it_like_a_simulation(self) -> None:
+        launch = _definitions()[3].simulation
+        assert launch is not None
+        payload = MuJoCoHeadsetLeaderPayload(profile="rebot_b601", bimanual=True, name="vr-1")
+        assert [scene.id for scene in launch.scenes] == [launch.default_scene]  # one, so the dialog has no choice
+        assert launch.owner_name(payload) == "vr-1"
+        assert (launch.noun, launch.cameras) == ("VR leader", False)  # Studio does not call it a simulation
+        argv = launch.argv(launch.default_scene, payload)
+        assert argv[:4] == [sys.executable, "-m", "physicalai_mujoco_plugin", "headset"]
+        assert argv[4:8] == ["--profile", "rebot_b601", "--bimanual", "--name=vr-1"]
+        for flags in (["--status-json"], ["--exit-with-parent"], ["--http-port", "8097"], ["--http-port-fallback"]):
+            assert _contains(argv, flags), flags
+        assert _contains(argv, ["--dashboard-port", "0"]) and _contains(argv, ["--dashboard-theme", "studio"])
+        assert launch.standalone_argv(launch.default_scene, payload) == [
+            "physicalai-mujoco", "headset", "--profile", "rebot_b601", "--bimanual", "--name=vr-1", "--http-port", "8097",
+        ]  # fmt: skip
+        from physicalai_mujoco_plugin.__main__ import _build_parser  # noqa: PLC0415
+
+        parsed = _build_parser().parse_args(argv[3:])  # the headset command takes every flag
+        assert (parsed.profile, parsed.bimanual, parsed.name, parsed.dashboard_port) == ("rebot_b601", True, "vr-1", 0)
+
+
+def test_an_older_studio_plugin_still_registers_the_catalog() -> None:
+    import dataclasses  # noqa: PLC0415
+
+    from physicalai_mujoco_plugin import studio_catalog as sc  # noqa: PLC0415
+
+    from typing import Generic, TypeVar  # noqa: PLC0415
+
+    payload = TypeVar("payload")
+
+    @dataclasses.dataclass(frozen=True)
+    class LaunchBeforeNoun(Generic[payload]):  # physicalai-studio-plugin 0.5.0's fields, without noun and cameras
+        scenes: tuple[object, ...]
+        default_scene: str
+        payload_owner_name: object
+        build_argv: object = None
+        max_seed: int | None = None
+        labels: tuple[str, ...] = ()
+        build_standalone_argv: object = None
+        build_payload_argv: object = None
+
+    assert sc.launch_options(LaunchBeforeNoun, noun="VR leader", cameras=False) == {}
+    assert sc.launch_options(SimulationLaunch, noun="VR leader", cameras=False) == {"noun": "VR leader", "cameras": False}
+    with patch.object(sc, "SimulationLaunch", LaunchBeforeNoun):
+        launch = sc.headset_leader_launch()
+    assert not hasattr(launch, "noun")  # Studio then calls it a simulation, but every entry registers
+
+
+def _contains(argv: list[str], flags: list[str]) -> bool:
+    return any(argv[index : index + len(flags)] == flags for index in range(len(argv)))
+
+
 class TestGeneratedEntries:
     """STU-1/STU-2: one follower entry per supported profile and arm layout."""
 
@@ -497,6 +590,7 @@ class TestGeneratedEntries:
             ("MuJoCo_FrankaResearch3_Follower", "mujoco-franka_fr3-follow"),
             ("MuJoCo_FrankaDuo_Follower", "mujoco-franka_duo-follow"),
             ("MuJoCo_OpenArmv2_Follower", "mujoco-openarm-follow"),
+            ("MuJoCo_OpenArmv2physicalai_Follower", "mujoco-openarm_physicalai-follow"),
             ("MuJoCo_UniversalRobotsUR5e_Follower", "mujoco-ur5e-follow"),
             ("MuJoCo_ALOHA_Follower", "mujoco-aloha-follow"),
             ("MuJoCo_SOARM100_Follower", "mujoco-so_arm100-follow"),
@@ -546,7 +640,7 @@ class TestGeneratedEntries:
         assert [entry.profile.name for entry in list_catalog_entries()] == ["so101", "so101"]
 
     def test_generated_payloads_default_to_their_owner(self) -> None:
-        for definition, entry in zip(_definitions()[3:], list_catalog_entries()[2:], strict=True):
+        for definition, entry in zip(_definitions()[4:], list_catalog_entries()[2:], strict=True):
             payload_model = definition.robot_payload
             payload = payload_model()
             assert (payload.name, payload.http_url) == (entry.owner_name, "http://127.0.0.1:8080")
@@ -562,7 +656,9 @@ class TestGeneratedEntries:
         asset = definitions["MuJoCo_WidowXAI_Follower"].asset
         assert str(asset.urdf_relative_path) == "trossen_wxai-1/robot.urdf"
         assert asset.root_resolver.func is ensure_robot_urdf
-        assert asset.joint_map == {f"{name}.pos": [f"{name}_channel"] for name in list_catalog_entries()[2].joint_names()}
+        assert asset.joint_map == {
+            f"{name}.pos": [f"{name}_channel"] for name in list_catalog_entries()[2].joint_names()
+        }
         assert str(definitions["MuJoCo_SO101_Follower"].asset.urdf_relative_path) == "so101/so101_new_calib.urdf"
 
     def test_only_twins_get_a_bimanual_entry(self) -> None:
@@ -626,6 +722,7 @@ class TestSimulationLaunch:
     def test_followers_offer_the_scenes_for_their_arm_count_and_the_leader_none(self) -> None:
         launches = {d.type: d.simulation for d in _definitions()}
         assert launches.pop("MuJoCo_Virtual_Leader") is None
+        assert launches.pop("MuJoCo_Headset_Leader") is not None  # Studio starts it too: TestHeadsetLeaderDefinition
         so101 = ["single_pick_place", "yahtzee", "conveyor_sort"]
         expected = {
             "MuJoCo_SO101_Follower": so101,
@@ -638,6 +735,7 @@ class TestSimulationLaunch:
                 ["single_pick_place", "bucket_sort"],
             ),
             "MuJoCo_OpenArmv2_Follower": ["openarm_cell"],
+            "MuJoCo_OpenArmv2physicalai_Follower": ["openarm_cell"],
             **dict.fromkeys(
                 ["MuJoCo_UnitreeG1_Follower", "MuJoCo_UnitreeGo2_Follower", "MuJoCo_BostonDynamicsSpot_Follower"],
                 ["floor_flat"],
@@ -840,7 +938,7 @@ class TestAutopilot:
 
     def test_followers_with_a_simulation_have_an_autopilot_spec(self) -> None:
         for definition in _definitions():
-            if definition.simulation is not None:
+            if definition.simulation is not None and definition.role == "follower":  # the headset leader has none
                 assert definition.simulation.autopilot is not None, definition.type
         spec = _definitions()[0].simulation.autopilot  # type: ignore[union-attr]
         assert spec is not None

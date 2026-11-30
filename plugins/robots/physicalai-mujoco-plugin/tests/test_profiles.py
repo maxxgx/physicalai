@@ -123,6 +123,7 @@ def test_registry_has_hand_written_profiles_and_any_menagerie_model() -> None:
         "franka_fr3",
         "franka_duo",
         "openarm",
+        "openarm_physicalai",
         "ur5e",
         "aloha",
         "so_arm100",

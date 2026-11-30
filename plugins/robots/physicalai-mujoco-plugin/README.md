@@ -71,6 +71,7 @@ The viewer opens on its **Simulation** tab, which controls the simulation. The *
 - **Randomization**: tick **Fixed seed** to reseed before every reset and scene switch, so object layouts repeat. Untick it to go back to random layouts.
 - **Episode** (`single_pick_place` only): the cube respawns after it rests on the target for the success dwell. Turn **Auto-reset** off or change the dwell here. The panel shows the countdown and the number of completed episodes.
 - **Conveyor** (`conveyor_sort` only, in place of **Episode**): **Belt running** pauses or resumes the belt and the item feed. **Belt speed** sets the belt surface speed from 0 to 10 cm/s. The panel shows the items fed so far, the current and last episode's score, and the sorting rule.
+- **Teleop** (robots with end effectors): move the arms from the viewer instead of a leader arm, and see whether a headset drives them. While teleoperation drives the arms, actions from Studio or a policy are ignored. See [Teleoperate from the viewer or a headset](#teleoperate-from-the-viewer-or-a-headset).
 - **Objects**: tick **Drag objects** to show a handle on each free object. While you drag, the object stays at the handle's pose. When you let go, it falls from there with zero velocity. The target stays fixed.
 - **Cameras**: tick **Show previews** to see low-rate thumbnails of the rendered cameras. Previews start off because every open viewer receives them.
 - **Shutdown** asks for confirmation before stopping the owner (hidden with `--viewer-theme studio` or `compact`).
@@ -78,6 +79,57 @@ The viewer opens on its **Simulation** tab, which controls the simulation. The *
 On the **Camera** tab, **Follow** chooses a body for the view to stay on: a free object, the target, or a gripper. Orbiting and zooming keep the view on it. Panning away stops following, and **Follow** goes back to **None**. **None**, the default, is a free camera that nothing moves. While you drag the followed object, the view holds still, then glides back onto it when you let go. **FOV** and **Reset View** apply to every open viewer. The follow choice is shared too. Following moves the viewer cameras; the rendered scene itself never shifts.
 
 Switching scenes rebuilds the whole viewer for the new model. The follow, drag and preview settings carry over to the new scene; following an object the new scene lacks falls back to **None**. Changes made over HTTP show up in the panel within about half a second. Camera settings are viewer-only and have no HTTP endpoint.
+
+### Teleoperate from the viewer or a headset
+
+Tick **Drag the grippers** in the **Teleop** folder to show a handle at each gripper: drag its arrows to move the gripper and its rings to turn it. Inverse kinematics turns the handle's pose into joint targets every control tick, at most 3 rad/s per joint, and keeps each arm near its home posture where the gripper pose leaves it free, so a seven-joint arm's elbow does not drift. Letting go of a target the arm cannot reach puts the handle back where the gripper got to. Untick it to hand the arms back to actions. `POST /teleop` switches the handles over HTTP.
+
+#### From a VR headset (Meta Quest)
+
+Start the simulation with `--xr-port` to serve a WebXR page on your local network, over HTTPS:
+
+```bash
+physicalai-mujoco start --profile openarm --xr-port 8443
+```
+
+The log and the **Teleop** folder show its address, for example `https://<your-mac>.local:8443/` and `https://<LAN address>:8443/`, and a six-digit pairing code. The headset and the computer must be on the same network (on macOS, allow incoming connections for Python if the firewall asks).
+
+The page listens on every network interface. The pairing code keeps other devices from watching the cameras or driving the arms, but anyone who has it can, and the certificate proves nothing about who connects. Use it only on a network you trust, as with the robot's own transport, and keep it off guest or public Wi-Fi.
+
+1. Open the address in the headset's browser. The certificate is self-signed: choose **Advanced**, then **Proceed**, once. Enter the pairing code; the browser keeps it (the code stays the same across restarts, stored beside the certificate in the Menagerie cache).
+2. Press **Start**. The headset draws the simulation in 3D, life-size, over your room (passthrough): you look out from just above the robot's shoulders (and above its highest joint), facing the scene's workspace the way you looked. The camera streams float above it, the `overview` camera in the middle. For as long as the session runs, the arms ignore actions from Studio or a policy. One page drives the arms at a time: a second headset or browser watches until the first ends its session or disconnects.
+3. Hold a controller's **grip** button to move its arm (the left controller the left arm; either controller a robot with one arm): the gripper then moves and turns as the controller does from where you gripped, in the robot's directions as you see it. Release the grip and the arm holds; grip again to carry on from there, so you can move your hand back without moving the arm. Joint targets move at most 1.5 rad/s.
+4. The **trigger** closes that arm's gripper.
+5. Or grab the arm where you want to move it. Bring a controller near the arm and dots show the points you can grab: the gripper and the joints along the arm (the elbow, the wrist). Within 5 cm of one, a pulsing ring marks it and the controller buzzes; hold the grip to take it, and the ring turns amber. A held joint moves with the controller, moved by the joints before it, while the joints after it keep their angles. Hold the gripper with one controller and the elbow with the other to place both: the gripper's pose first, the elbow as close as the arm allows. An elbow you let go stays where you put it.
+6. **A** or **X** brings the robot back in front of you, **B** or **Y** shows or hides the cameras. The left thumbstick moves the robot down and up, the right one nearer and farther (pull back to watch it from behind). The robot stays put while you hold an arm.
+
+Every arm profile works with the headset, one robot or two (`--bimanual`). To record what you do in Studio, use the **MuJoCo Virtual Leader** as the environment's leader (as in [Lead a follower with the autopilot by hand](#lead-a-follower-with-the-autopilot-by-hand), step 1; leave the autopilot off) and record from the dataset page as with a leader arm: the simulation publishes the joint targets the headset sets on `GET /leader`, and Studio records them as the actions. To drive a real arm, use the headset leader below instead: it runs no simulation.
+
+The page fetches the scene's meshes once (about 4 MB for the OpenArm cell) and then only the bodies' poses, 60 times a second. It draws the geoms the viewer shows (groups 0 to 2) and, see-through, group 3 geoms whose material is a glass, like the cell's walls; the floor is your room's. Opened on a computer, the page shows the view the headset starts with. Exit the session in the headset to hand the arms back.
+
+#### Drive a real arm, the headset as a hand tracker
+
+`physicalai-mujoco headset` turns the controllers into a leader arm for Physical AI Studio. You look at the real arm, not into the headset: wear it, or hang it around your neck, where its cameras still track the controllers in front of your chest. Nothing is simulated. The arm's twin profile gives the joint names, the driver's joint frame and the kinematics, and inverse kinematics turns the controllers into joint targets that Studio sends to the real follower.
+
+```bash
+physicalai-mujoco headset --profile rebot_b601            # one arm
+physicalai-mujoco headset --profile trossen_wxai --bimanual  # two arms, left_* and right_*
+```
+
+Run it on the machine that runs Studio, with the plugin installed into Studio's environment. In Studio, add the **Headset Leader (VR controllers)**, pick the robot it leads (its twin, and two arms or one), make it the environment's leader with the real arm as the follower, then teleoperate and record as with a leader arm. A Studio that starts simulations starts the headset leader the same way, from the robot's page, and shows the dashboard there; otherwise run the command above yourself (`--http-port` matches the robot's address, 8097 by default).
+
+- Hold a controller's **grip** to move its arm (the left controller the left arm): the gripper follows the controller's motion from where you gripped. Release it, or lose the controller's tracking, and the arm stops where it is, even partway to where your hand went; grip again to carry on, so you can move your hand back without moving the arm. The grip always takes its own arm's gripper; there are no joint grab points.
+- While you hold the grip, the **trigger** closes the gripper, but only once it has caught up with the gripper's opening: taking hold never snaps the gripper open or shut.
+- While you hold the grip, pushing that controller's **thumbstick** sideways turns the gripper about the wrist (the arm's last joint), right for clockwise as seen from behind the gripper, on top of your own wrist's turn: a human wrist turns less than most robot wrists. `--stick-roll-speed` sets how fast (90 deg/s by default; 0 turns it off).
+- Press **A** or **X** while facing the arm the way the operator stands (by default behind it, looking where it reaches; `--facing 180` stands in front of it) so the controllers' directions match the arm's.
+- Each read of the leader carries the follower's measured joints. The targets start where the follower is when Studio starts reading (also after a pause), and jump to it when nothing holds an arm for a second and the follower stands more than 5 degrees away (a policy or a person moved it), so teleoperation always resumes from the arm's pose; either lets go of everything held, and the trigger has to catch up with the gripper again. A follower the twin cannot take, with a joint more than a degree (or a normalized unit) outside the twin's range, gets no targets: Studio stops with the joint's name until it is moved back into range. One follower reads a leader at a time, and a failed solve stops the leader serving targets rather than repeating stale ones.
+- Joint targets move at most `--max-joint-speed` (150 deg/s by default, the reBot B601 RS driver's limit on its large joints); the follower's driver applies its own limits too. `--motion-scale` moves the gripper more or less than your hand.
+
+Studio passes the follower's joints to a leader that asks for them (`observe_follower`); a Studio without that support gets no pose from the headset leader, so it never moves the arm.
+
+Connect the Quest to the computer with a USB data cable: over Wi-Fi the controllers' samples arrive late and unevenly. With [adb](https://developer.android.com/tools/adb) installed (`brew install --cask android-platform-tools` on macOS, `sudo apt install adb` on Ubuntu, plus a udev rule for the Quest's vendor id `2833`) and the headset's developer mode on, the leader watches the cable: once you allow USB debugging in the headset (tick "Always allow from this computer"), it forwards the page to the headset's `https://localhost:8443/`, keeps tracking on with the headset off your face, and opens the page in the headset's browser; press **Start**. A page reached over the cable needs no pairing code. It does all of this again when the cable or adb reconnects, and the dashboard says what it waits for. `--no-adb` leaves the headset alone. Without the cable, open the logged `https://...:8443/` address and enter the pairing code, as above.
+
+The dashboard (`http://127.0.0.1:8098`, `--dashboard-port`) shows the targets as a see-through ghost arm over the measured arm and the controllers, with the headset's and the cable's state, Studio's control rate, how old the controller pose is when Studio reads it (controller to Studio, p50 and p95), and how far the arm trails. **Latency details** charts the last minute of those latencies, the headset's round trip and the gaps between its frames and between Studio's reads (the worst per half second), with their p50, p95, p99 and max.
 
 ### Bimanual simulation
 
@@ -457,6 +509,9 @@ curl -i http://127.0.0.1:8080/viewer
 # Reset/randomize the current scene (floating bases also return to their start pose), or move the arm to its home pose
 curl -X POST http://127.0.0.1:8080/reset
 curl -X POST http://127.0.0.1:8080/home
+
+# Show the viewer's gripper handles, which then drive the arms; false hands the arms back to actions
+curl -X POST http://127.0.0.1:8080/teleop -H 'Content-Type: application/json' -d '{"mouse": true}'
 
 # Move the overview camera across the table, facing the robots, and back behind them
 curl -X POST http://127.0.0.1:8080/overview -H 'content-type: application/json' -d '{"style": "front"}'

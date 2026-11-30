@@ -777,7 +777,7 @@ _SCENES: dict[str, SceneConfig] = {
         spawn_min_r=0.0,
         spawn_max_r=0.12,
         spawn_angle_half_deg=180.0,
-        robots=("openarm",),
+        robots=("openarm", "openarm_physicalai"),
         # One model with both arms; the cell holds one of it.
         arm_counts=(1,),
         # From the front-left, through the front glass, which the viewer hides: the lifter's rail

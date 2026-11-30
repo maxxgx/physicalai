@@ -32,6 +32,8 @@ from physicalai_mujoco_plugin.profiles.openarm import (
     OPENARM_FINGER_OPEN_DEG,
     OPENARM_GRIPPER_OPEN_DEG,
     OPENARM_HOME_DEG,
+    OPENARM_PHYSICALAI_JOINTS,
+    OPENARM_PHYSICALAI_PROFILE,
     OPENARM_PROFILE,
 )
 from physicalai_mujoco_plugin.robot import MuJoCoRobot
@@ -129,7 +131,9 @@ def test_a_local_copy_replaces_the_download(archive: tuple[object, list[str]], t
     assert requests == []
 
 
-def test_studio_finds_the_model_once_it_is_downloaded_or_copied(archive: tuple[object, list[str]], tmp_path: Path) -> None:
+def test_studio_finds_the_model_once_it_is_downloaded_or_copied(
+    archive: tuple[object, list[str]], tmp_path: Path
+) -> None:
     """Studio generates the 3D model only from a model already there (``models_available``), never downloading it."""
     model, _ = archive
     profile = get_profile("openarm")
@@ -234,7 +238,9 @@ class TestCell:
 
     def test_at_home_only_the_block_touches_the_cell(self) -> None:
         scene = get_scene("openarm_cell")
-        composed = compose_scene(scene.scene_xml_path, OPENARM_PROFILE, scene_layout=scene.layout_for(OPENARM_PROFILE, 1))
+        composed = compose_scene(
+            scene.scene_xml_path, OPENARM_PROFILE, scene_layout=scene.layout_for(OPENARM_PROFILE, 1)
+        )
         model = composed.model
         data = mujoco.MjData(model)
         (binding,) = composed.robots
@@ -299,3 +305,55 @@ def test_fetching_the_profile_uses_the_external_model() -> None:
     with patch("physicalai_mujoco_plugin.compose.fetch_external", return_value="sentinel") as fetch:
         assert fetch_profile(OPENARM_PROFILE) == "sentinel"
     fetch.assert_called_once_with(OPENARM_V2, "openarm_bimanual", None)
+
+
+DATASET_NAMES = tuple(
+    f"{side}_{joint}" for side in ("left", "right") for joint in (*OPENARM_PHYSICALAI_JOINTS, "gripper")
+)
+"""``rhecker/openarm-tube-handling-v2``'s state and action names (``.pos`` stripped), recorded through
+``physicalai-openarm-plugin``."""
+
+
+@pytest.fixture(scope="module")
+def twin() -> Iterator[MuJoCoRobot]:
+    robot = MuJoCoRobot("openarm_physicalai", cameras=[])
+    robot.connect()
+    yield robot
+    robot.disconnect()
+
+
+@pytest.mark.requires_download
+class TestPhysicalaiOpenArmProfile:
+    """The twin under ``physicalai-openarm-plugin``'s channels, so a headset leader matches that follower."""
+
+    def test_channels_match_the_followers_joints_in_order(self, twin: MuJoCoRobot) -> None:
+        assert tuple(channel.name for channel in OPENARM_PHYSICALAI_PROFILE.channels) == DATASET_NAMES
+        assert tuple(twin.joint_names) == DATASET_NAMES
+        assert get_profile("openarm_physicalai") is OPENARM_PHYSICALAI_PROFILE
+
+    def test_grippers_open_to_plus_65_left_and_minus_65_right(self, twin: MuJoCoRobot) -> None:
+        twin.reset()
+        action = twin.get_observation().joint_positions.copy()
+        finger_open = np.radians(OPENARM_FINGER_OPEN_DEG)
+        for side, public, finger in (("left", 65.0, finger_open), ("right", -65.0, -finger_open)):
+            action[twin.joint_names.index(f"{side}_gripper")] = public
+        observed = _settle(twin, action)
+        for side, public, finger in (("left", 65.0, finger_open), ("right", -65.0, -finger_open)):
+            assert observed[twin.joint_names.index(f"{side}_gripper")] == pytest.approx(public, abs=1.0)
+            assert twin._sim.data.joint(f"openarm_{side}_finger_joint1").qpos[0] == pytest.approx(finger, abs=0.02)  # noqa: SLF001
+
+    def test_arm_joints_map_one_to_one_onto_the_model(self, twin: MuJoCoRobot) -> None:
+        twin.reset()
+        action = twin.get_observation().joint_positions.copy()
+        action[twin.joint_names.index("right_shoulder_roll")] = 20.0
+        action[twin.joint_names.index("left_wrist_pitch")] = 30.0
+        observed = _settle(twin, action)
+        data = twin._sim.data  # noqa: SLF001
+        for side in ("left", "right"):
+            for index, joint in enumerate(OPENARM_PHYSICALAI_JOINTS, start=1):
+                reported = observed[twin.joint_names.index(f"{side}_{joint}")]
+                assert reported == pytest.approx(
+                    np.degrees(data.joint(f"openarm_{side}_joint{index}").qpos[0]), abs=1e-3
+                )
+        assert observed[twin.joint_names.index("right_shoulder_roll")] == pytest.approx(20.0, abs=1.0)
+        assert observed[twin.joint_names.index("left_wrist_pitch")] == pytest.approx(30.0, abs=1.0)

@@ -129,6 +129,11 @@ class SimulationLaunch(Generic[_PayloadT]):
             seed, in place of ``build_argv``.
         autopilot: How Studio records the simulation's demonstrator (its autopilot), or ``None`` when
             it has none.
+        noun: What Studio calls the process in its buttons and status ("Start {noun}", "{noun}
+            running"): ``"simulation"``, or the plugin's own name for a process that is not one,
+            such as ``"VR leader"`` for a leader driven from a headset. Written as it reads mid-sentence.
+        cameras: Whether the process streams cameras. Studio shows their startup step, and warns
+            when one that should starts without them, only when it does.
     """
 
     scenes: tuple[SimulationScene, ...]
@@ -140,15 +145,20 @@ class SimulationLaunch(Generic[_PayloadT]):
     build_standalone_argv: SimulationPayloadArgvBuilder[_PayloadT] | None = None
     build_payload_argv: SimulationPayloadArgvBuilder[_PayloadT] | None = None
     autopilot: AutopilotSpec[_PayloadT] | None = None
+    noun: str = "simulation"
+    cameras: bool = True
 
     def __post_init__(self) -> None:
         """Validate the scenes, the default scene, the seed range, the labels and the builders.
 
         Raises:
             ValueError: If ``scenes`` is empty, two scenes share an id, ``default_scene`` is not
-                one of them, ``max_seed`` is negative, a label is blank, or not exactly one of
-                ``build_argv`` and ``build_payload_argv`` is set.
+                one of them, ``max_seed`` is negative, a label or ``noun`` is blank, or not exactly
+                one of ``build_argv`` and ``build_payload_argv`` is set.
         """
+        if not self.noun.strip():
+            msg = "noun must not be blank"
+            raise ValueError(msg)
         if (self.build_argv is None) == (self.build_payload_argv is None):
             msg = "set exactly one of build_argv and build_payload_argv"
             raise ValueError(msg)

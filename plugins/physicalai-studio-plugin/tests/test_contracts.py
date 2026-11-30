@@ -253,11 +253,18 @@ def test_each_launch_has_its_own_seed_range() -> None:
         ({"max_seed": -1}, "max_seed must be a non-negative integer or None"),
         ({"max_seed": 1.5}, "max_seed must be a non-negative integer or None"),
         ({"labels": ("1 arm", " ")}, "labels must not be blank"),
+        ({"noun": " "}, "noun must not be blank"),
     ],
 )
 def test_simulation_launch_rejects_invalid_definitions(kwargs: dict[str, Any], message: str) -> None:
     with pytest.raises(ValueError, match=message):
         _launch(**kwargs)
+
+
+def test_a_launch_is_a_simulation_with_cameras_unless_it_says_otherwise() -> None:
+    assert (_launch().noun, _launch().cameras) == ("simulation", True)
+    leader = _launch(noun="VR leader", cameras=False)
+    assert (leader.noun, leader.cameras) == ("VR leader", False)
 
 
 @pytest.mark.parametrize(

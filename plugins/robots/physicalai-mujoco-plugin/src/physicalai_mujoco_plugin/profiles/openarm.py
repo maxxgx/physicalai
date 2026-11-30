@@ -100,10 +100,71 @@ OPENARM_PROFILE = RobotProfile(
     customize=customize_openarm,
     default_scene="openarm_cell",
     end_effectors=tuple(
-        EndEffector(body=f"openarm_{side}_ee_base_link", pos=_FINGER_TIP, axis=(0.0, 0.0, -1.0))
+        EndEffector(
+            body=f"openarm_{side}_ee_base_link",
+            pos=_FINGER_TIP,
+            axis=(0.0, 0.0, -1.0),
+            gripper=f"{side}_gripper",
+            gripper_opens_up=side == "left",  # the right finger joint opens toward -45 degrees
+        )
         for side in OPENARM_SIDES
     ),
 )
+
+OPENARM_PHYSICALAI_JOINTS = (
+    "shoulder_pitch",
+    "shoulder_roll",
+    "shoulder_yaw",
+    "elbow",
+    "wrist_yaw",
+    "wrist_pitch",
+    "wrist_roll",
+)
+"""Joints 1-7 under the names ``physicalai-openarm-plugin`` (``BimanualOpenArm_Follower``) reports."""
+OPENARM_PHYSICALAI_GRIPPER_SCALES = {
+    "left": OPENARM_GRIPPER_OPEN_DEG / OPENARM_FINGER_OPEN_DEG,
+    "right": OPENARM_GRIPPER_OPEN_DEG / OPENARM_FINGER_OPEN_DEG,
+}
+"""Gripper degrees per model finger degree. That plugin's grippers open to +65 on the left and -65 on
+the right (its limits, and the tube-handling dataset recorded with it), the same directions as the
+model's fingers (+45 left, -45 right), so both scales are positive."""
+
+
+def _physicalai_channels() -> tuple[ChannelOverride, ...]:
+    channels: list[ChannelOverride] = []
+    for side in OPENARM_SIDES:
+        channels.extend(
+            ChannelOverride(name=f"{side}_{joint}", actuators=(f"{side}_joint{index}_ctrl",))
+            for index, joint in enumerate(OPENARM_PHYSICALAI_JOINTS, start=1)
+        )
+        channels.append(
+            ChannelOverride(
+                name=f"{side}_gripper",
+                actuators=(f"{side}_finger1_ctrl",),
+                unit="degrees",
+                scale=OPENARM_PHYSICALAI_GRIPPER_SCALES[side],
+            )
+        )
+    return tuple(channels)
+
+
+OPENARM_PHYSICALAI_PROFILE = RobotProfile(
+    name="openarm_physicalai",
+    display_name="OpenArm v2 physicalai",
+    menagerie_model=OPENARM_V2.name,
+    menagerie_entry="openarm_bimanual",
+    tier="twin",
+    provisional=True,
+    channels=_physicalai_channels(),
+    default_unit="degrees",
+    customize=customize_openarm,
+    default_scene="openarm_cell",
+    end_effectors=OPENARM_PROFILE.end_effectors,
+)
+"""The same twin under ``physicalai-openarm-plugin``'s channels: left then right, each side's seven
+joints in shoulder-to-wrist order and then its gripper, so a leader built on it matches that
+follower's joints one to one. The arm joints map 1:1 with the same sign onto the model (replays of
+the tube-handling dataset in the vials simulation succeed with that map)."""
 
 __all__ = [
     "OPENARM_CAMERAS",
@@ -111,6 +172,9 @@ __all__ = [
     "OPENARM_GRIPPER_OPEN_DEG",
     "OPENARM_GRIPPER_SCALES",
     "OPENARM_HOME_DEG",
+    "OPENARM_PHYSICALAI_GRIPPER_SCALES",
+    "OPENARM_PHYSICALAI_JOINTS",
+    "OPENARM_PHYSICALAI_PROFILE",
     "OPENARM_PROFILE",
     "OPENARM_SIDES",
     "customize_openarm",

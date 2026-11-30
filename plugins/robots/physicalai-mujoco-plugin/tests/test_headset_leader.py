@@ -148,6 +148,30 @@ def test_the_trigger_takes_the_gripper_over_only_once_it_catches_up(rebot: tuple
     assert _pose(leader)[-1] == pytest.approx(0.0, abs=1e-6)
 
 
+def test_a_squeeze_jumping_past_the_gripper_takes_it_over(rebot: tuple[HeadsetLeader, _FakeHeadset]) -> None:
+    leader, headset = rebot
+    closed_ish = -60.0  # degrees of the driver's gripper: -270 open, 0 closed
+    leader.exchange([0.0, -60.0, -90.0, 30.0, 0.0, 0.0, closed_ish])
+    headset.hold((0.0, 1.0, -0.3), trigger=0.0)  # gripped with the trigger loose: the gripper waits
+    _ticks(leader, 3)
+    assert _pose(leader)[-1] == pytest.approx(closed_ish)
+    headset.hold((0.0, 1.0, -0.3), trigger=1.0)  # one quick squeeze, past the gripper in a single tick
+    _ticks(leader, 3)
+    assert _pose(leader)[-1] == pytest.approx(0.0, abs=1e-6)  # caught on the way: it follows the trigger
+
+
+def test_a_takeover_starts_the_gripper_from_its_command_not_its_reading(
+    rebot: tuple[HeadsetLeader, _FakeHeadset],
+) -> None:
+    leader, _ = rebot
+    measured = [10.0, -40.0, -60.0, 20.0, 5.0, -15.0, -80.0]  # the fingers stop on an object at -80
+    commanded = [11.0, -41.0, -61.0, 21.0, 6.0, -14.0, 0.0]  # while the model squeezes it closed
+    reply = leader.exchange(measured, commanded=commanded)
+    # The arm starts where it measures; the gripper keeps squeezing, so the object is not let go.
+    np.testing.assert_allclose(reply["joint_positions"][:6], measured[:6], atol=1e-6)
+    assert reply["joint_positions"][-1] == pytest.approx(0.0, abs=1e-6)
+
+
 def test_targets_follow_a_follower_moved_by_something_else(
     rebot: tuple[HeadsetLeader, _FakeHeadset], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -240,6 +264,20 @@ def test_studio_reads_the_leader_over_loopback_posting_the_follower(served: Head
         first = client.get_observation().timestamp
         time.sleep(0.05)
         assert client.get_observation().timestamp > first  # the leader keeps ticking: not stalled
+    finally:
+        client.disconnect()
+
+
+def test_studio_passes_the_last_command_so_a_takeover_keeps_the_squeeze(served: HeadsetLeader) -> None:
+    client = MuJoCoHeadsetLeader(http_port=served.http_port)
+    client.connect()
+    try:
+        measured = np.array([5.0, -30.0, -45.0, 10.0, 0.0, 0.0, -80.0])  # the fingers stop on an object
+        commanded = np.array([5.0, -30.0, -45.0, 10.0, 0.0, 0.0, 0.0])  # squeezed closed
+        client.observe_follower(measured, commanded=commanded)
+        pose = client.get_observation().joint_positions
+        np.testing.assert_allclose(pose[:6], measured[:6], atol=1e-4)
+        assert pose[-1] == pytest.approx(0.0, abs=1e-4)
     finally:
         client.disconnect()
 

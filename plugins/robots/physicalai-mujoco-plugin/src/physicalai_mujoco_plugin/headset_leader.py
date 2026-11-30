@@ -385,7 +385,9 @@ class HeadsetLeader:
     # Studio's reads
     # ------------------------------------------------------------------
 
-    def exchange(self, follower: list[float] | None, owner: str | None = None) -> dict[str, Any]:
+    def exchange(
+        self, follower: list[float] | None, owner: str | None = None, commanded: list[float] | None = None
+    ) -> dict[str, Any]:
         """Take the follower's measured joints (if given) and return the pose for Studio.
 
         Reads that resume after ``READ_GAP_S``, or come from a new *owner*, start the targets at the
@@ -395,6 +397,8 @@ class HeadsetLeader:
             follower: The follower's measured joints, public units; ``None`` only reads the pose.
             owner: Who posts them (one Studio driver connection); another owner is refused while
                 this one's reads keep coming.
+            commanded: The action last sent to the follower, public units, if Studio passes it: a fresh
+                start takes the grippers from it, so one squeezing an object keeps squeezing.
 
         Returns:
             ``seq``, ``joint_names``, ``units``, ``joint_positions`` (``None`` until a follower
@@ -423,7 +427,7 @@ class HeadsetLeader:
                 self._owner = owner
                 self.follower = values
                 if fresh:
-                    self._take_follower(values)
+                    self._take_follower(values, commanded)
                     if self.targets is not None:
                         logger.info("Headset leader: Studio reads again; the targets start at the follower's pose")
                 else:
@@ -523,18 +527,29 @@ class HeadsetLeader:
         if lag is not None:
             self.latency.add("follower_lag", lag, now)
 
-    def _take_follower(self, follower: np.ndarray) -> None:
+    def _take_follower(self, follower: np.ndarray, commanded: list[float] | None = None) -> None:
         """Set every target, and the ghost, to the follower's pose, and let go of everything held.
 
         A pose the twin cannot take within ``SEED_TOLERANCE`` (outside its joint ranges) gives no
         targets and a fault instead: the twin would clip it, and the arm would jump to the clipped pose.
+        With *commanded* (the follower's last action), each gripper starts from its command instead: a
+        gripper squeezing an object measures more open than it is told, and starting there lets go.
         """
         sim, teleop = self.sim, self.teleop
         assert sim is not None  # noqa: S101 - loaded before serving
-        for channels, values in self._split(follower):
+        seed, grippers = follower, []
+        if commanded is not None and len(commanded) == len(follower):
+            grippers = self._gripper_indices()
+            if grippers:
+                seed = follower.copy()
+                seed[grippers] = np.asarray(commanded, dtype=np.float64)[grippers]
+        for channels, values in self._split(seed):
             channels.write(values)
         taken = self._public_targets()
-        if self._unreachable(follower, taken):
+        # A gripper's command may lie past what the twin can show (squeezing past closed); only the joints
+        # it measures must be within reach.
+        joints = [i for i in range(len(follower)) if i not in set(grippers)]
+        if self._unreachable(follower[joints], taken[joints], indices=joints):
             return
         self.fault = None
         self.targets = taken
@@ -542,6 +557,18 @@ class HeadsetLeader:
             teleop.reset()
         self._place_ghost()
         self.seq += 1  # a new pose: a reader must not keep the one it read before
+
+    def _gripper_indices(self) -> list[int]:
+        """Return the public index of every arm's gripper (none without teleop)."""
+        if self.sim is None or self.teleop is None:
+            return []
+        offsets, offset = {}, 0
+        for channels in self.sim.channels:
+            offsets[id(channels)] = offset
+            offset += len(channels)
+        return sorted(
+            offsets[id(arm.channels)] + arm.gripper.channel for arm in self.teleop.arms if arm.gripper is not None
+        )
 
     def _public_targets(self) -> np.ndarray:
         return np.concatenate([channels.targets_to_public(channels.model_targets()) for channels in self.sim.channels])  # type: ignore[union-attr]
@@ -804,7 +831,7 @@ class _Handler(BaseHTTPRequestHandler):
             if not isinstance(follower, list):
                 self._reply(400, {"error": 'expected {"follower": [...]}: the pose answers the follower\'s joints'})
                 return
-            self._reply(200, self.leader.exchange(follower, owner=owner))
+            self._reply(200, self.leader.exchange(follower, owner=owner, commanded=_commanded(body)))
         except LeaderBusyError as exc:
             self._reply(409, {"error": str(exc)})
         except (ValueError, TypeError) as exc:
@@ -820,6 +847,12 @@ class _Handler(BaseHTTPRequestHandler):
             self.close_connection = True
         self.end_headers()
         self.wfile.write(body)
+
+
+def _commanded(body: dict[str, Any]) -> list[float] | None:
+    """Return the action last sent to the follower, when Studio passed one (``commanded``)."""
+    commanded = body.get("commanded")
+    return commanded if isinstance(commanded, list) else None
 
 
 def _serve(leader: HeadsetLeader) -> ThreadingHTTPServer:

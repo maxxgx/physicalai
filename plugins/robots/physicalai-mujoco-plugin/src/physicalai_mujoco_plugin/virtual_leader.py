@@ -306,6 +306,7 @@ class MuJoCoHeadsetLeader(MuJoCoVirtualLeader):
         self._verified_epoch: str | None = None
         """The leader process whose identity was checked; a pose from another is checked first."""
         self._follower: list[float] | None = None
+        self._commanded: list[float] | None = None
         self._owner = uuid.uuid4().hex
         """This reader's name for the leader's lease: one follower at a time."""
 
@@ -386,10 +387,15 @@ class MuJoCoHeadsetLeader(MuJoCoVirtualLeader):
             raise ConnectionError(msg)
         self._verified_epoch = answered
 
-    def observe_follower(self, observation: object) -> None:
-        """Take the follower's newest measured joints (or an observation with ``joint_positions``) for the next read."""
+    def observe_follower(self, observation: object, commanded: object = None) -> None:
+        """Take the follower's newest measured joints (or an observation with ``joint_positions``) for the next read.
+
+        *commanded*, the action last sent to the follower, lets a takeover start a gripper from what it was told
+        (a squeeze on an object) rather than from where it measures, which would let go of the object.
+        """
         positions = getattr(observation, "joint_positions", observation)  # an observation, or the joints themselves
         self._follower = None if positions is None else [float(v) for v in np.asarray(positions).ravel()]
+        self._commanded = None if commanded is None else [float(v) for v in np.asarray(commanded).ravel()]
 
     def disconnect(self) -> None:
         """Close the connection and forget the follower."""
@@ -414,7 +420,10 @@ class MuJoCoHeadsetLeader(MuJoCoVirtualLeader):
     def _request(self) -> tuple[str, bytes | None, dict[str, str]]:
         if self._follower is None:
             return "GET", None, {}
-        body = json.dumps({"follower": self._follower}).encode()
+        payload: dict[str, list[float]] = {"follower": self._follower}
+        if self._commanded is not None and len(self._commanded) == len(self._follower):
+            payload["commanded"] = self._commanded
+        body = json.dumps(payload).encode()
         return "POST", body, {"Content-Type": "application/json", HEADSET_OWNER_HEADER: self._owner}
 
 

@@ -260,6 +260,8 @@ class TeleopArm:
     """Joint targets this arm wrote last tick; anything else means something else moved the arm."""
     gripper_caught: bool = False
     """The trigger has taken the gripper over since the tool point was grabbed (``gripper_takeover``)."""
+    gripper_side: int = 0
+    """Which side of the gripper's opening the trigger was on last tick, until it catches: +1 more open, -1 less."""
     velocity: np.ndarray | None = None
     """Speed of each joint target over the last tick, rad/s, while ``HeadsetOptions.joint_accel`` limits it."""
 
@@ -789,7 +791,11 @@ class Teleop:
 
     @staticmethod
     def _take_gripper(arm: TeleopArm, wanted: float) -> float | None:
-        """Return the gripper opening the trigger asks for once it has caught up with the gripper, else ``None``."""
+        """Return the gripper opening the trigger asks for once it has caught up with the gripper, else ``None``.
+
+        The trigger catches the gripper when it comes within ``GRIPPER_CATCH`` of its opening or passes it
+        from either side between two ticks, so a quick squeeze takes over without hunting for the point.
+        """
         if arm.gripper is None:
             return None
         if not arm.gripper_caught:
@@ -797,7 +803,10 @@ class Teleop:
             span = gripper.opened - gripper.closed
             target = float(arm.channels.model_targets()[gripper.channel])
             now = min(max((target - gripper.closed) / span, 0.0), 1.0) if span else 0.0
-            arm.gripper_caught = abs(wanted - now) <= GRIPPER_CATCH
+            side = 1 if wanted > now else -1
+            crossed = arm.gripper_side not in (0, side)
+            arm.gripper_caught = crossed or abs(wanted - now) <= GRIPPER_CATCH
+            arm.gripper_side = side
         return wanted if arm.gripper_caught else None
 
     def _nearest_point(self, data: mujoco.MjData, position: np.ndarray) -> int | None:
@@ -836,6 +845,7 @@ class Teleop:
             arm.tool_held = True
             arm.snap = False
             arm.gripper_caught = False
+            arm.gripper_side = 0
             roll_axis = self._roll_axis(arm, data)
             twist_axis = None if roll_axis is None else target_rot @ roll_axis
             roll_axis = roll_axis if self.options.stick_roll_speed else None
@@ -892,6 +902,7 @@ class Teleop:
         arm.goal = None
         arm.opening = None  # the gripper keeps its target
         arm.gripper_caught = False
+        arm.gripper_side = 0
         arm.dirty = arm.released = arm.moving = arm.snap = False
         arm.reached = True
 
@@ -907,6 +918,7 @@ class Teleop:
         for arm in chosen:
             self._sync_arm(arm)
             arm.gripper_caught = False
+            arm.gripper_side = 0
         self._hover.clear()
 
     # ------------------------------------------------------------------

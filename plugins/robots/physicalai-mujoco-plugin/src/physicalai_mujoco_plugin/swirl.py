@@ -113,10 +113,10 @@ OPENARM_SWIRL = SwirlMotion(
         ("joint7", math.radians(22.0)),  # wrist roll
     ),
     period=0.95,
-    cycles=3.0,
-    ramp=0.5,
+    cycles=1.0,
+    ramp=0.25,
 )
-"""The left wrist's swirl of the tube-handling demos, three swings instead of the demos' one."""
+"""The left wrist's swirl of the tube-handling demos: one wobble, a swing each way, as the demos do."""
 
 SWIRLS: dict[str, SwirlMotion] = {"openarm": OPENARM_SWIRL, "openarm_physicalai": OPENARM_SWIRL}
 """The swirl of each profile that has one, by profile name."""

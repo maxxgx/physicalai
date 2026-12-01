@@ -57,6 +57,8 @@ _OTHER_SIDE = {"left": "right", "right": "left"}
 
 MOUSE_JOINT_SPEED = 3.0
 """Fastest a joint target moves after a viewer handle, rad/s (m/s for slides)."""
+_SWIRL_CLIP_RAD = 1e-9
+"""A swirl target moved by more than this to stay in range counts as cut short."""
 HEADSET_JOINT_SPEED = 1.5
 """Fastest a joint target moves after a VR controller, rad/s: slower, since a hand moves fast and far."""
 LIMIT_MARGIN = math.radians(2.0)
@@ -154,6 +156,21 @@ class HeadsetOptions:
     the hands take the arms on their own side for an operator who faces the robot (``facing`` = pi),
     as with a GELLO in front of the arms. Every per-controller path follows (grabs, hover, trigger,
     thumbstick roll); what the page is told about its controllers stays by the hand that holds them."""
+    swirl: bool = True
+    """A profile with a preprogrammed swirl (:data:`~physicalai_mujoco_plugin.swirl.SWIRLS`) plays it on
+    :meth:`Teleop.toggle_swirl`."""
+
+
+@dataclass
+class _SwirlRun:
+    """A swirl being played: the swirling arm's joint targets when it started, and its clock."""
+
+    base: np.ndarray
+    t: float = 0.0
+    stop_at: float | None = None
+    """When a second press asked it to stop early; it fades from then."""
+    clipped: bool = False
+    """A joint hit its range during this swirl (logged once)."""
 
 
 def _vector(values: np.ndarray) -> tuple[float, float, float]:
@@ -582,6 +599,12 @@ class Teleop:
         self._held: frozenset[str] = frozenset()
         """Names of the arms a controller holds, for :meth:`status` on other threads."""
         self._synced = False
+        self.swirl_motion, self.swirl_arm, self._swirl_index = self._find_swirl(profile)
+        self._swirl: _SwirlRun | None = None
+        self._after_swirl: set[str] = set()
+        """Arm sides whose grip was held as a swirl ended: not heard until the grip opens (no surprise grab)."""
+        self.swirls_finished = 0
+        """Counts the swirls that ended (played out or stopped), for the page's buzz."""
         view = self._operator_view(workspace)
         self.view = view if self.options.facing is None else OperatorView(view.eye, self.options.facing)
 
@@ -644,6 +667,9 @@ class Teleop:
             self._follow_controllers(data, controllers or {}, dt)
         speed = self.options.joint_speed if self.headset else MOUSE_JOINT_SPEED
         for arm in self.arms:
+            if self._swirl is not None and arm is self.swirl_arm:
+                self._swirl_step(arm, dt)
+                continue
             current = self._targets(arm)
             if arm.dirty or arm.released or arm.moving:
                 self._solve_targets(arm, current, speed * dt)
@@ -684,6 +710,7 @@ class Teleop:
         return {
             "mouse": self.mouse,
             "headset": self.headset,
+            "swirling": self.swirling,
             "arms": [
                 {
                     "name": arm.name,
@@ -699,6 +726,95 @@ class Teleop:
         }
 
     # ------------------------------------------------------------------
+    # Swirl
+    # ------------------------------------------------------------------
+
+    @property
+    def swirling(self) -> bool:
+        """Whether an arm plays its preprogrammed swirl."""
+        return self._swirl is not None
+
+    def toggle_swirl(self) -> str:
+        """Start the profile's swirl on its arm, or stop the one playing early (it fades out).
+
+        The swirling arm lets go of any hand that held it and stays where its joint targets were when
+        the swirl started; its hand is ignored until the swirl ends, then grabs again to move it. The
+        gripper keeps its target throughout.
+
+        Returns:
+            ``started``, ``stopping``, or ``unavailable`` (no swirl for this robot, or nothing drives the arms).
+        """
+        if self.swirl_motion is None or self.swirl_arm is None or not self.drives:
+            return "unavailable"
+        if self._swirl is not None:
+            if self._swirl.stop_at is None:
+                self._swirl.stop_at = self._swirl.t
+            return "stopping"
+        arm = self.swirl_arm
+        for side in [side for side, grab in self._grabs.items() if grab.arm is arm]:
+            self._release(side)
+        self._stop_arm(arm)
+        self._swirl = _SwirlRun(base=self._targets(arm).copy())
+        return "started"
+
+    def _swirl_step(self, arm: TeleopArm, dt: float) -> None:
+        """Write the swirl's joint targets for this tick; at its end, the arm stands where it started."""
+        from loguru import logger  # noqa: PLC0415
+
+        run, motion = self._swirl, self.swirl_motion
+        assert run is not None  # noqa: S101 - only called while a swirl plays
+        assert motion is not None  # noqa: S101
+        run.t += dt
+        offsets = motion.offsets(run.t, run.stop_at)
+        goal = run.base.copy()
+        if offsets is not None:
+            goal[list(self._swirl_index)] += offsets
+        # Keep inside the range teleoperation keeps; a start already outside it is not pulled in.
+        low, high = np.minimum(arm.lower, run.base), np.maximum(arm.upper, run.base)
+        clipped = np.clip(goal, low, high)
+        cut = np.abs(clipped - goal) > _SWIRL_CLIP_RAD
+        if not run.clipped and np.any(cut):
+            run.clipped = True
+            names = [arm.joints[i] for i in np.flatnonzero(cut)]
+            logger.warning("Swirl: {} at the end of its range; the swirl is cut short there", ", ".join(names))
+        arm.channels.write_model_targets(dict(zip(arm.joints, clipped, strict=True)))
+        arm.written = self._targets(arm)
+        if offsets is None:
+            self._swirl = None
+            self._after_swirl |= set(arm.sides)
+            self.swirls_finished += 1
+            self._sync_arm(arm)
+            arm.written = self._targets(arm)
+
+    def _heard(self, controllers: Mapping[str, Controller]) -> Mapping[str, Controller]:
+        """Return the controllers without the swirling arm's, nor one whose grip was still held as a swirl ended."""
+        for side in list(self._after_swirl):
+            if (controller := controllers.get(side)) is None or controller.squeeze < GRIP_OFF:
+                self._after_swirl.discard(side)
+        quiet = set(self._after_swirl)
+        if self._swirl is not None and self.swirl_arm is not None:
+            quiet |= set(self.swirl_arm.sides)
+        return {side: c for side, c in controllers.items() if side not in quiet} if quiet else controllers
+
+    def _find_swirl(self, profile: RobotProfile) -> tuple[Any, TeleopArm | None, tuple[int, ...]]:
+        """Return the profile's swirl (slowed to the joints' speed), its arm and its joints' indices in the chain."""
+        from physicalai_mujoco_plugin.swirl import SWIRLS  # noqa: PLC0415
+
+        motion = SWIRLS.get(profile.name) if self.options.swirl else None
+        if motion is None:
+            return None, None, ()
+        arm = next((arm for arm in self.arms if arm.sides == frozenset((motion.side,))), None)
+        if arm is None:
+            return None, None, ()
+        index = []
+        for suffix, _ in motion.joints:
+            found = [i for i, name in enumerate(arm.joints) if name.endswith(suffix)]
+            if len(found) != 1:
+                return None, None, ()
+            index.append(found[0])
+        return motion.within(0.95 * self.options.joint_speed, self.options.joint_accel), arm, tuple(index)
+
+    # ------------------------------------------------------------------
     # Controllers
     # ------------------------------------------------------------------
 
@@ -709,6 +825,7 @@ class Teleop:
         the arm's last joint, on top of the controller's own turn.
         """
         controllers = self._smoothed(self._by_arm_side(controllers), dt)
+        controllers = self._heard(controllers)
         for side in list(self._grabs):
             controller = controllers.get(side)
             if controller is None or controller.squeeze < GRIP_OFF:
@@ -837,7 +954,7 @@ class Teleop:
             if arm.gripper_start is None:
                 arm.gripper_start = wanted
             side = 1 if wanted > now else -1
-            crossed = arm.gripper_side not in (0, side)
+            crossed = arm.gripper_side not in {0, side}
             if crossed or abs(wanted - now) <= GRIPPER_CATCH:
                 arm.gripper_caught = True
             elif abs(wanted - arm.gripper_start) > GRIPPER_MOVE:

@@ -20,6 +20,7 @@ const frames = {};
 let scene = null; // the newest geometry and view, as fetched
 let poses = null; // the newest poses: version, then x y z qw qx qy qz per body
 let grabs = { hover: {}, held: {} }; // the grab point each controller hovers and holds, by side
+let swirl = { hand: null, active: false }; // the controller whose A/X plays the swirl (null: both recenter), and whether one plays
 let sceneLoading = false;
 let sceneFailed = -Infinity;
 let camerasChanged = false; // the camera list changed: the headset lays the panels out again
@@ -82,6 +83,7 @@ function connect() {
     if (typeof event.data === "string") {
       const message = JSON.parse(event.data);
       if (message.type === "grabs") grabs = { hover: message.hover || {}, held: message.held || {} };
+      if (message.type === "swirl") swirl = { hand: message.hand || null, active: !!message.active };
       if (message.type === "ping" && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: "pong", t: message.t }));
       return;
     }
@@ -587,12 +589,16 @@ async function detect() {
 // Reads the controllers: their poses, triggers and grips for the server, and the buttons and
 // thumbsticks that move the robot and toggle the cameras.
 function readInputs(xrFrame, space) {
-  const inputs = { controllers: {}, sources: {}, recenter: false, panels: false, raise: 0, push: 0, holding: false };
+  const inputs = { controllers: {}, sources: {}, recenter: false, swirl: false, panels: false, raise: 0, push: 0, holding: false };
   for (const source of xrFrame.session.inputSources) {
     const buttons = source.gamepad ? source.gamepad.buttons : [];
     const axes = source.gamepad ? source.gamepad.axes : [];
     const value = (index) => (buttons[index] ? buttons[index].value : 0);
-    if (buttons[4] && buttons[4].pressed) inputs.recenter = true;
+    // A (right) or X (left): the hand that drives the swirling arm plays the swirl, the other recenters.
+    if (buttons[4] && buttons[4].pressed) {
+      if (swirl.hand && source.handedness === swirl.hand) inputs.swirl = true;
+      else inputs.recenter = true;
+    }
     if (buttons[5] && buttons[5].pressed) inputs.panels = true;
     if (value(1) > GRIP_HELD) inputs.holding = true;
     const stick = axes.length > 3 && Math.abs(axes[3]) > STICK_DEAD ? -axes[3] : 0;
@@ -629,7 +635,8 @@ start.onclick = async () => {
   let place = null;
   let panels = null;
   let showPanels = true;
-  const held = { recenter: false, panels: false };
+  const held = { recenter: false, swirl: false, panels: false };
+  let swirlFelt = false;
   let last = null;
   let felt = { hover: {}, held: {} };
   session.addEventListener("end", () => {
@@ -648,6 +655,8 @@ start.onclick = async () => {
       panels = null;
     }
     if (inputs.panels && !held.panels) showPanels = !showPanels;
+    if (inputs.swirl && !held.swirl) send({ type: "swirl" }); // start, or stop one that plays
+    held.swirl = inputs.swirl;
     held.recenter = inputs.recenter;
     held.panels = inputs.panels;
     if (place && !inputs.holding) {
@@ -662,6 +671,11 @@ start.onclick = async () => {
     buzz(inputs.sources, felt.hover, grabs.hover, 0.25, 15);
     buzz(inputs.sources, felt.held, grabs.held, 0.6, 30);
     felt = grabs;
+    if (swirl.active !== swirlFelt) {
+      // A long buzz in the swirl hand when the swirl starts and when it ends.
+      buzz(inputs.sources, {}, swirl.hand ? { [swirl.hand]: 1 } : {}, 0.8, 120);
+      swirlFelt = swirl.active;
+    }
     const message = { type: "frame", head: pose(viewer), ...inputs.controllers };
     if (place) message.frame = { p: anchor(place), q: yaw(place) };
     send(message);

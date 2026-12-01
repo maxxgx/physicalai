@@ -498,13 +498,29 @@ class HeadsetLeader:
         self._resync(now)
         if self.targets is None:
             return  # the follower moved where the twin cannot follow: no pose until it is back
+        if self.xr is not None:
+            for _ in range(self.xr.take_swirl_presses()):
+                logger.info("Swirl button: {}", teleop.toggle_swirl())
         if teleop.drives:
             teleop.tick(sim.data, dt, self.controllers)  # type: ignore[arg-type]
+        if self.xr is not None:
+            self.xr.set_swirl(self.swirl_hand(), active=teleop.swirling)
         self.targets = self._public_targets()
         self._place_ghost()
         if self.recorder is not None:
             self.recorder.tick(now, dt, self.exercise, self.controllers, self.follower, self.targets)
         self.seq += 1  # only a tick that updated the targets counts: a failing one reads as stalled
+
+    def swirl_hand(self) -> str | None:
+        """Return the controller whose A/X button plays the swirl: the hand that drives the swirling arm.
+
+        ``None`` when the robot has no swirl; then both buttons bring the robot back in front.
+        """
+        teleop = self.teleop
+        if teleop is None or teleop.swirl_motion is None:
+            return None
+        side = teleop.swirl_motion.side
+        return {"left": "right", "right": "left"}[side] if self.options.swap_sides else side
 
     def _log_pose_age(self, now: float) -> None:
         """Log how long ago the controllers were where the pose Studio reads now puts the arm.

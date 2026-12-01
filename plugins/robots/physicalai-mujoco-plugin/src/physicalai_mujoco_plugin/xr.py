@@ -349,6 +349,10 @@ class XRServer:
         """The pairing code, once :meth:`start` read it."""
         self._grabs: str | None = None
         """The newest grab state for the page, as its JSON message."""
+        self._swirl_info: str | None = None
+        """The page's swirl button and whether a swirl plays, as the JSON message the page gets."""
+        self._swirl_presses = 0
+        """Swirl button presses of the driving page not yet taken by the leader."""
         self._clients = 0
         self._arrivals: deque[float] = deque()
         """When the driving page's recent samples arrived, ``time.monotonic()``."""
@@ -427,6 +431,16 @@ class XRServer:
             self._server.stop()
             self._server = None
 
+    def set_swirl(self, hand: str | None, *, active: bool) -> None:
+        """Tell the page whose A/X button plays the swirl (``None``: both recenter), and whether one plays."""
+        self._swirl_info = json.dumps({"type": "swirl", "hand": hand, "active": active}, sort_keys=True)
+
+    def take_swirl_presses(self) -> int:
+        """Return how often the driving page asked for the swirl since the last call, and forget them."""
+        with self._lock:
+            presses, self._swirl_presses = self._swirl_presses, 0
+        return presses
+
     def set_grab_state(self, state: Mapping[str, Mapping[str, int]]) -> None:
         """Tell the page which grab points the controllers hover and hold (``Teleop.grab_state``)."""
         self._grabs = json.dumps({"type": "grabs", **state}, sort_keys=True)
@@ -445,11 +459,15 @@ class XRServer:
                 if self.latency is not None:
                     self.latency.add("headset_rtt", self._rtt_s * 1000)
             return
-        if not isinstance(message, dict) or message.get("type") not in {"frame", "end"}:
+        if not isinstance(message, dict) or message.get("type") not in {"frame", "end", "swirl"}:
             return
         with self._lock:
             if self._owner not in {None, connection} and self.latest() is not None:
                 return  # another page drives the arms
+            if message["type"] == "swirl":
+                if self._owner == connection:
+                    self._swirl_presses += 1
+                return
             if message["type"] == "end":
                 self._owner, self._sample = None, None
                 return
@@ -554,7 +572,7 @@ class XRServer:
 
     async def _push_poses(self, websocket: WebSocket) -> None:
         """Send the bodies' poses whenever the simulation has new ones, and the grab state when it changes."""
-        sent, grabs, pinged = None, None, 0.0
+        sent, grabs, swirl, pinged = None, None, None, 0.0
         with contextlib.suppress(WebSocketDisconnect, RuntimeError):
             while True:
                 if time.monotonic() - pinged >= PING_INTERVAL_S:
@@ -567,6 +585,9 @@ class XRServer:
                 if self._grabs is not None and self._grabs != grabs:
                     grabs = self._grabs
                     await websocket.send_text(grabs)
+                if self._swirl_info is not None and self._swirl_info != swirl:
+                    swirl = self._swirl_info
+                    await websocket.send_text(swirl)
                 await asyncio.sleep(POSE_INTERVAL_S)
 
 

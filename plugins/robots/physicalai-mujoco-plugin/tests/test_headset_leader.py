@@ -38,6 +38,15 @@ FRAME = XRPose(np.zeros(3), np.eye(3))
 class _FakeHeadset:
     def __init__(self) -> None:
         self.sample: XRSample | None = None
+        self.presses = 0
+        self.swirl: tuple[str | None, bool] | None = None
+
+    def take_swirl_presses(self) -> int:
+        presses, self.presses = self.presses, 0
+        return presses
+
+    def set_swirl(self, hand: str | None, *, active: bool) -> None:
+        self.swirl = (hand, active)
 
     def hold(
         self,
@@ -888,3 +897,123 @@ def test_a_leader_that_names_no_process_is_refused_every_time() -> None:
         for server in servers:
             server.shutdown()
             server.server_close()
+
+
+def _openarm(*, front: bool) -> tuple[HeadsetLeader, _FakeHeadset, list[float]]:
+    from physicalai_mujoco_plugin.__main__ import _build_parser, headset_options  # noqa: PLC0415
+
+    argv = ["headset", "--profile", "openarm_physicalai", *(["--front"] if front else [])]
+    leader = HeadsetLeader(
+        "openarm_physicalai",
+        options=headset_options(_build_parser().parse_args(argv)),
+        xr_port=None,
+        dashboard_port=None,
+    )
+    leader._load()  # noqa: SLF001
+    headset = _FakeHeadset()
+    leader.xr = headset  # type: ignore[assignment]
+    follower = [10.0, 5.0, 0.0, 60.0, 0.0, 0.0, 0.0, 30.0, -10.0, -5.0, 0.0, 60.0, 0.0, 0.0, 0.0, -30.0]
+    leader.exchange(follower, owner="studio")
+    return leader, headset, follower
+
+
+def test_the_swirl_button_is_on_the_hand_that_drives_the_left_arm() -> None:
+    front, headset, _ = _openarm(front=True)
+    headset.hold((0.3, 1.0, -0.3), side="left")
+    _ticks(front, 1)
+    assert headset.swirl == ("right", False)  # facing the robot: A on the right controller
+    behind, headset, _ = _openarm(front=False)
+    headset.hold((0.3, 1.0, -0.3), side="left")
+    _ticks(behind, 1)
+    assert headset.swirl == ("left", False)  # behind it: X on the left controller
+    rebot, _ = _leader()
+    assert rebot.swirl_hand() is None  # no swirl for this robot: both buttons recenter
+
+
+def test_the_swirl_plays_on_the_left_wrist_and_ends_where_it_started() -> None:
+    leader, headset, follower = _openarm(front=True)
+    headset.hold((0.3, 1.0, -0.3), side="right")  # the right hand holds the robot's left arm
+    _ticks(leader, 2)
+    tele = leader.teleop
+    assert tele.held == frozenset({"openarm_left_ee_base_link"})
+    start = _pose(leader)
+    headset.presses = 1
+    _ticks(leader, 1)
+    assert tele.swirling and headset.swirl == ("right", True)
+    assert tele.held == frozenset()  # the swirl lets go of the hand
+    motion = tele.swirl_motion
+    names = leader.joint_names
+    wrist = [names.index(f"left_{joint}") for joint in ("wrist_yaw", "wrist_pitch", "wrist_roll")]
+    still = [i for i in range(len(names)) if i not in wrist]
+    peak = np.zeros(len(names))
+    previous = start
+    steps = int(motion.duration / DT) + 5
+    for _ in range(steps):
+        headset.hold((0.5, 1.2, -0.6), side="right")  # the hand moves and grips: ignored while it swirls
+        _ticks(leader, 1)
+        pose = _pose(leader)
+        peak = np.maximum(peak, np.abs(pose - start))
+        # Never faster than the leader's joint speed (degrees here), and only the left wrist moves.
+        assert np.max(np.abs(pose - previous)[wrist]) <= np.degrees(leader.options.joint_speed) * DT + 1e-6
+        np.testing.assert_allclose(pose[still], start[still], atol=1e-6)
+        previous = pose
+    assert not tele.swirling and headset.swirl == ("right", False)
+    np.testing.assert_allclose(_pose(leader), start, atol=1e-6)  # back where it started
+    _ticks(leader, 20)  # the grip still held: nothing grabs until it opens
+    np.testing.assert_allclose(_pose(leader), start, atol=1e-6)
+    headset.hold((0.5, 1.2, -0.6), side="right", squeeze=0.0)
+    _ticks(leader, 1)
+    headset.hold((0.5, 1.2, -0.6), side="right")
+    _ticks(leader, 1)
+    assert tele.held == frozenset({"openarm_left_ee_base_link"})  # a new grip takes it again
+    assert peak[wrist[0]] > 20.0 and peak[wrist[2]] > 12.0  # wrist yaw and roll swing (degrees)
+    _ = follower
+
+
+def test_a_second_press_stops_the_swirl_early() -> None:
+    leader, headset, _ = _openarm(front=True)
+    headset.hold((0.3, 1.0, -0.3), side="left", squeeze=0.0)  # a session, nothing held
+    _ticks(leader, 2)
+    start = _pose(leader)
+    headset.presses = 1
+    _ticks(leader, 50)  # 0.5 s in
+    assert leader.teleop.swirling
+    headset.presses = 1
+    ramp = leader.teleop.swirl_motion.ramp
+    _ticks(leader, int(ramp / DT) + 3)
+    assert not leader.teleop.swirling  # it faded out within one ramp, well before its full length
+    np.testing.assert_allclose(_pose(leader), start, atol=1e-6)
+
+
+def test_the_swirl_offsets_are_smooth_within_limits_and_end_at_zero() -> None:
+    from physicalai_mujoco_plugin.swirl import OPENARM_SWIRL  # noqa: PLC0415
+
+    motion = OPENARM_SWIRL.within(np.radians(142.0))
+    speed, _ = motion.peaks()
+    assert speed <= np.radians(142.0) * 1.01
+    assert np.allclose(motion.offsets(0.0), 0.0)
+    assert np.allclose(motion.offsets(motion.duration - 1e-4), 0.0, atol=1e-4)
+    assert motion.offsets(motion.duration) is None
+    stopped = [motion.offsets(t, stop_at=1.0) for t in np.arange(1.0, 1.0 + motion.ramp + 0.02, 0.001)]
+    assert stopped[-1] is None
+    tail = np.array([o for o in stopped if o is not None])
+    assert np.max(np.abs(np.diff(tail, axis=0))) < np.radians(1.0)  # no jump when it stops
+
+
+def test_the_swirl_stays_inside_a_joint_s_range() -> None:
+    leader, headset, _ = _openarm(front=True)
+    headset.hold((0.3, 1.0, -0.3), side="left", squeeze=0.0)  # a session, nothing held
+    _ticks(leader, 2)
+    arm = leader.teleop.swirl_arm
+    index = leader.teleop._swirl_index  # noqa: SLF001
+    yaw = arm.joints[index[0]]
+    # Put the wrist yaw near its upper end, where the swirl's first swing would leave the range.
+    targets = arm.channels.model_targets()
+    channel = arm.joint_channels[index[0]]
+    targets[channel] = arm.upper[index[0]] - np.radians(5.0)
+    arm.channels.write_model_target(channel, targets[channel])
+    leader.teleop.reset([arm])
+    headset.presses = 1
+    for _ in range(int(leader.teleop.swirl_motion.duration / DT) + 5):
+        _ticks(leader, 1)
+        assert arm.channels.model_targets()[channel] <= arm.upper[index[0]] + 1e-9, yaw

@@ -20,7 +20,7 @@ const frames = {};
 let scene = null; // the newest geometry and view, as fetched
 let poses = null; // the newest poses: version, then x y z qw qx qy qz per body
 let grabs = { hover: {}, held: {} }; // the grab point each controller hovers and holds, by side
-let swirl = { hand: null, active: false }; // the controller whose A/X plays the swirl (null: both recenter), and whether one plays
+let swirl = { hand: null, active: false, refused: 0 }; // the controller whose A/X plays the swirl (null: both recenter), and whether one plays
 let sceneLoading = false;
 let sceneFailed = -Infinity;
 let camerasChanged = false; // the camera list changed: the headset lays the panels out again
@@ -83,7 +83,9 @@ function connect() {
     if (typeof event.data === "string") {
       const message = JSON.parse(event.data);
       if (message.type === "grabs") grabs = { hover: message.hover || {}, held: message.held || {} };
-      if (message.type === "swirl") swirl = { hand: message.hand || null, active: !!message.active };
+      if (message.type === "swirl") {
+        swirl = { hand: message.hand || null, active: !!message.active, refused: message.refused || 0 };
+      }
       if (message.type === "ping" && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: "pong", t: message.t }));
       return;
     }
@@ -637,6 +639,7 @@ start.onclick = async () => {
   let showPanels = true;
   const held = { recenter: false, swirl: false, panels: false };
   let swirlFelt = false;
+  let refusedFelt = swirl.refused;
   let last = null;
   let felt = { hover: {}, held: {} };
   session.addEventListener("end", () => {
@@ -675,6 +678,13 @@ start.onclick = async () => {
       // A long buzz in the swirl hand when the swirl starts and when it ends.
       buzz(inputs.sources, {}, swirl.hand ? { [swirl.hand]: 1 } : {}, 0.8, 120);
       swirlFelt = swirl.active;
+    }
+    if (swirl.refused !== refusedFelt) {
+      // Two short buzzes when a press was refused (the arms are too far from the macro's start).
+      const hand = swirl.hand ? { [swirl.hand]: 1 } : {};
+      buzz(inputs.sources, {}, hand, 1.0, 80);
+      setTimeout(() => buzz(inputs.sources, {}, hand, 1.0, 80), 200);
+      refusedFelt = swirl.refused;
     }
     const message = { type: "frame", head: pose(viewer), ...inputs.controllers };
     if (place) message.frame = { p: anchor(place), q: yaw(place) };

@@ -40,13 +40,15 @@ class _FakeHeadset:
         self.sample: XRSample | None = None
         self.presses = 0
         self.swirl: tuple[str | None, bool] | None = None
+        self.refused = 0
 
     def take_swirl_presses(self) -> int:
         presses, self.presses = self.presses, 0
         return presses
 
-    def set_swirl(self, hand: str | None, *, active: bool) -> None:
+    def set_swirl(self, hand: str | None, *, active: bool, refused: int = 0) -> None:
         self.swirl = (hand, active)
+        self.refused = refused
 
     def hold(
         self,
@@ -899,13 +901,17 @@ def test_a_leader_that_names_no_process_is_refused_every_time() -> None:
             server.server_close()
 
 
-def _openarm(*, front: bool) -> tuple[HeadsetLeader, _FakeHeadset, list[float]]:
+def _openarm(*, front: bool, macro: bool = False) -> tuple[HeadsetLeader, _FakeHeadset, list[float]]:
+    """The OpenArm leader; ``macro=False`` puts the swirl back on the button (the tests of the swirl)."""
+    from dataclasses import replace  # noqa: PLC0415
+
     from physicalai_mujoco_plugin.__main__ import _build_parser, headset_options  # noqa: PLC0415
 
     argv = ["headset", "--profile", "openarm_physicalai", *(["--front"] if front else [])]
+    options = replace(headset_options(_build_parser().parse_args(argv)), macro=macro)
     leader = HeadsetLeader(
         "openarm_physicalai",
-        options=headset_options(_build_parser().parse_args(argv)),
+        options=options,
         xr_port=None,
         dashboard_port=None,
     )
@@ -922,6 +928,10 @@ def test_the_swirl_button_is_on_the_hand_that_drives_the_left_arm() -> None:
     headset.hold((0.3, 1.0, -0.3), side="left")
     _ticks(front, 1)
     assert headset.swirl == ("right", False)  # facing the robot: A on the right controller
+    pour, headset, _ = _openarm(front=True, macro=True)
+    headset.hold((0.3, 1.0, -0.3), side="left")
+    _ticks(pour, 1)
+    assert headset.swirl == ("right", False)  # the macro takes the same button
     behind, headset, _ = _openarm(front=False)
     headset.hold((0.3, 1.0, -0.3), side="left")
     _ticks(behind, 1)
@@ -1017,3 +1027,121 @@ def test_the_swirl_stays_inside_a_joint_s_range() -> None:
     for _ in range(int(leader.teleop.swirl_motion.duration / DT) + 5):
         _ticks(leader, 1)
         assert arm.channels.model_targets()[channel] <= arm.upper[index[0]] + 1e-9, yaw
+
+
+# ----------------------------------------------------------------------
+# Recorded macro (swirl + pour)
+# ----------------------------------------------------------------------
+
+
+def _macro_columns(leader: HeadsetLeader) -> list[int]:
+    return [leader.joint_names.index(joint) for joint in leader.teleop.macro.joints]
+
+
+def _grippers(leader: HeadsetLeader) -> list[int]:
+    return [i for i, name in enumerate(leader.joint_names) if "gripper" in name]
+
+
+def test_the_macro_moves_to_its_start_replays_it_and_holds_its_last_frame() -> None:
+    from physicalai_mujoco_plugin.macro import eased_clock  # noqa: PLC0415
+
+    leader, headset, _ = _openarm(front=True, macro=True)
+    headset.hold((0.3, 1.0, -0.3), side="right")  # the right hand holds the robot's left arm
+    _ticks(leader, 2)
+    tele = leader.teleop
+    macro = tele.macro
+    columns, grippers = _macro_columns(leader), _grippers(leader)
+    start = _pose(leader)
+    headset.presses = 1
+    _ticks(leader, 1)
+    assert tele.swirling and tele.status()["pouring"] and headset.swirl == ("right", True)
+    assert tele.held == frozenset()  # the macro lets go of the hand
+    run = tele._macro  # noqa: SLF001
+    approach = run.approach_s
+    assert approach >= 2.0
+    speed = np.degrees(leader.options.joint_speed) * DT
+    previous = _pose(leader)
+    for _ in range(int(approach / DT) - 1):
+        headset.hold((0.5, 1.2, -0.6), side="right")  # the hand moves and grips: ignored
+        _ticks(leader, 1)
+        pose = _pose(leader)
+        assert np.max(np.abs(pose - previous)) <= speed + 1e-6  # within the joints' speed
+        np.testing.assert_allclose(pose[grippers], start[grippers], atol=1e-6)  # the grippers keep theirs
+        previous = pose
+    _ticks(leader, 2)
+    np.testing.assert_allclose(_pose(leader)[columns], macro.frames[0], atol=0.5)  # at the recording's start
+    # Playback: the recorded frames, on the eased clock.
+    played = 0.0
+    while tele._macro is not None:  # noqa: SLF001
+        headset.hold((0.5, 1.2, -0.6), side="right")
+        _ticks(leader, 1)
+        pose = _pose(leader)
+        np.testing.assert_allclose(pose[grippers], start[grippers], atol=1e-6)
+        played = tele._macro.t - approach if tele._macro is not None else played  # noqa: SLF001
+        clock = eased_clock(played, macro.duration)
+        if tele._macro is not None and clock is not None:  # noqa: SLF001
+            np.testing.assert_allclose(pose[columns], macro.at(clock), atol=1e-3)
+    assert not tele.swirling and headset.swirl == ("right", False)
+    np.testing.assert_allclose(_pose(leader)[columns], macro.frames[-1], atol=1e-3)  # holds the last frame
+    _ticks(leader, 20)  # the grip still held: nothing grabs until it opens
+    np.testing.assert_allclose(_pose(leader)[columns], macro.frames[-1], atol=1e-3)
+    headset.hold((0.5, 1.2, -0.6), side="right", squeeze=0.0)
+    _ticks(leader, 1)
+    headset.hold((0.5, 1.2, -0.6), side="right")
+    _ticks(leader, 1)
+    assert tele.held == frozenset({"openarm_left_ee_base_link"})  # a new grip takes it again
+
+
+def test_a_second_press_stops_the_macro_where_it_is() -> None:
+    leader, headset, _ = _openarm(front=True, macro=True)
+    headset.hold((0.3, 1.0, -0.3), side="left", squeeze=0.0)
+    _ticks(leader, 2)
+    headset.presses = 1
+    _ticks(leader, 80)
+    assert leader.teleop.status()["pouring"]
+    headset.presses = 1
+    _ticks(leader, 1)
+    held = _pose(leader)
+    assert not leader.teleop.swirling
+    _ticks(leader, 30)
+    np.testing.assert_allclose(_pose(leader), held, atol=1e-6)  # it holds there
+
+
+def test_the_macro_refuses_to_start_far_from_its_first_frame() -> None:
+    leader, headset, _ = _openarm(front=True, macro=True)
+    headset.hold((0.3, 1.0, -0.3), side="left", squeeze=0.0)
+    _ticks(leader, 2)
+    tele = leader.teleop
+    column = tele._macro_columns[3]  # noqa: SLF001 - the left elbow
+    arm = column.arm
+    channel = arm.joint_channels[column.joint]
+    first = tele._macro_frames[0][3]  # noqa: SLF001
+    far = first - np.radians(100.0)
+    arm.channels.write_model_target(channel, max(far, arm.lower[column.joint]))
+    tele.reset([arm])
+    if abs(arm.channels.model_targets()[channel] - first) <= np.radians(90.0):
+        pytest.skip("the elbow's range does not reach 90 degrees from the macro's start")
+    _ticks(leader, 1)
+    start = _pose(leader)
+    headset.presses = 1
+    _ticks(leader, 5)
+    assert not tele.swirling and tele.macro_refusals == 1 and headset.refused == 1
+    np.testing.assert_allclose(_pose(leader), start, atol=1e-6)
+
+
+def test_the_macro_clock_and_approach_stay_within_the_speed() -> None:
+    from physicalai_mujoco_plugin.macro import approach_duration, eased_clock, load_macro, min_jerk  # noqa: PLC0415
+
+    macro = load_macro("openarm_pour")
+    assert macro.frames.shape[1] == 14 and macro.fps == 30.0
+    assert macro.peak_speed() <= 0.95 * 150.0  # the recording plays at its own pace within the leader's speed
+    times = np.arange(0.0, macro.duration + 1.0, 0.001)
+    clock = np.array([c if (c := eased_clock(t, macro.duration)) is not None else np.nan for t in times])
+    pace = np.diff(clock) / 0.001
+    assert np.nanmax(pace) <= 1.0 + 1e-6 and pace[0] < 0.01  # starts at rest, never faster than recorded
+    assert eased_clock(macro.duration + 0.4, macro.duration) is None
+    distance, speed = np.radians(80.0), np.radians(140.0)
+    duration = approach_duration(distance, speed)
+    s = np.arange(0.0, 1.0, 0.0005)
+    peak = np.max(np.diff([min_jerk(x) for x in s]) / (0.0005 * duration)) * distance
+    assert peak <= speed * 1.001 and duration >= 2.0

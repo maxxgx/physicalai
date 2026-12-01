@@ -431,9 +431,12 @@ class XRServer:
             self._server.stop()
             self._server = None
 
-    def set_swirl(self, hand: str | None, *, active: bool) -> None:
-        """Tell the page whose A/X button plays the swirl (``None``: both recenter), and whether one plays."""
-        self._swirl_info = json.dumps({"type": "swirl", "hand": hand, "active": active}, sort_keys=True)
+    def set_swirl(self, hand: str | None, *, active: bool, refused: int = 0) -> None:
+        """Tell the page whose A/X button plays the swirl or macro (``None``: both recenter), whether one plays,
+        and how many presses were refused so far (the page buzzes twice for each new one)."""
+        self._swirl_info = json.dumps(
+            {"type": "swirl", "hand": hand, "active": active, "refused": refused}, sort_keys=True
+        )
 
     def take_swirl_presses(self) -> int:
         """Return how often the driving page asked for the swirl since the last call, and forget them."""

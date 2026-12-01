@@ -504,7 +504,7 @@ class HeadsetLeader:
         if teleop.drives:
             teleop.tick(sim.data, dt, self.controllers)  # type: ignore[arg-type]
         if self.xr is not None:
-            self.xr.set_swirl(self.swirl_hand(), active=teleop.swirling)
+            self.xr.set_swirl(self.swirl_hand(), active=teleop.swirling, refused=teleop.macro_refusals)
         self.targets = self._public_targets()
         self._place_ghost()
         if self.recorder is not None:
@@ -512,14 +512,14 @@ class HeadsetLeader:
         self.seq += 1  # only a tick that updated the targets counts: a failing one reads as stalled
 
     def swirl_hand(self) -> str | None:
-        """Return the controller whose A/X button plays the swirl: the hand that drives the swirling arm.
+        """Return the controller whose A/X button plays the swirl or the macro: the hand that drives its (left) arm.
 
         ``None`` when the robot has no swirl; then both buttons bring the robot back in front.
         """
         teleop = self.teleop
-        if teleop is None or teleop.swirl_motion is None:
+        side = teleop.button_side if teleop is not None else None
+        if side is None:
             return None
-        side = teleop.swirl_motion.side
         return {"left": "right", "right": "left"}[side] if self.options.swap_sides else side
 
     def _log_pose_age(self, now: float) -> None:

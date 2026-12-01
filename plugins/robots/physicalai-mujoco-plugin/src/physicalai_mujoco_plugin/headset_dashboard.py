@@ -89,7 +89,9 @@ def panel_markdown(status: dict[str, Any]) -> str:
     arms = (status.get("teleop") or {}).get("arms") or []
     held = ", ".join(arm["name"] for arm in arms if arm.get("held")) or "none"
     lines = [f"**Stopped:** {status['fault']}"] if status.get("fault") else []
-    if (status.get("teleop") or {}).get("swirling"):
+    if (status.get("teleop") or {}).get("pouring"):
+        lines.append("**Pouring** (press the button again to stop and hold)")
+    elif (status.get("teleop") or {}).get("swirling"):
         lines.append("**Swirling** (press the swirl button again to stop)")
     lines.append(f"**Headset:** {_headset_line(xr)}")
     if usb is not None:

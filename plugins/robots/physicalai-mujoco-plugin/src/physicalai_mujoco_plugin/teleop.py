@@ -59,6 +59,9 @@ MOUSE_JOINT_SPEED = 3.0
 """Fastest a joint target moves after a viewer handle, rad/s (m/s for slides)."""
 _SWIRL_CLIP_RAD = 1e-9
 """A swirl target moved by more than this to stay in range counts as cut short."""
+_MACRO_CLIP_RAD = 1e-3
+"""A macro target moved by more than this (0.06 degrees) to stay in range is logged; the recording sits on
+some joints' ends, where the follower stopped it."""
 HEADSET_JOINT_SPEED = 1.5
 """Fastest a joint target moves after a VR controller, rad/s: slower, since a hand moves fast and far."""
 LIMIT_MARGIN = math.radians(2.0)
@@ -159,6 +162,9 @@ class HeadsetOptions:
     swirl: bool = True
     """A profile with a preprogrammed swirl (:data:`~physicalai_mujoco_plugin.swirl.SWIRLS`) plays it on
     :meth:`Teleop.toggle_swirl`."""
+    macro: bool = True
+    """A profile with a recorded macro (:data:`~physicalai_mujoco_plugin.macro.MACROS`) plays it on
+    :meth:`Teleop.toggle_swirl` instead of the swirl."""
 
 
 @dataclass
@@ -171,6 +177,27 @@ class _SwirlRun:
     """When a second press asked it to stop early; it fades from then."""
     clipped: bool = False
     """A joint hit its range during this swirl (logged once)."""
+
+
+@dataclass
+class _MacroRun:
+    """A macro being played: where the arms' joint targets were when it started, and its clock."""
+
+    start: np.ndarray
+    """Model targets of the macro's columns at the press."""
+    approach_s: float
+    t: float = 0.0
+    clipped: bool = False
+    """A joint hit its range during this macro (logged once)."""
+
+
+@dataclass(frozen=True)
+class _MacroColumn:
+    """Where one column of the macro goes: an arm, the joint's index in its chain, and its channel."""
+
+    arm: TeleopArm
+    joint: int
+    channel: int
 
 
 def _vector(values: np.ndarray) -> tuple[float, float, float]:
@@ -605,6 +632,10 @@ class Teleop:
         """Arm sides whose grip was held as a swirl ended: not heard until the grip opens (no surprise grab)."""
         self.swirls_finished = 0
         """Counts the swirls that ended (played out or stopped), for the page's buzz."""
+        self.macro, self._macro_columns, self._macro_frames = self._find_macro(profile)
+        self._macro: _MacroRun | None = None
+        self.macro_refusals = 0
+        """Counts presses that refused to start the macro (an arm too far from its start), for the page's buzz."""
         view = self._operator_view(workspace)
         self.view = view if self.options.facing is None else OperatorView(view.eye, self.options.facing)
 
@@ -666,7 +697,12 @@ class Teleop:
         if self.headset:
             self._follow_controllers(data, controllers or {}, dt)
         speed = self.options.joint_speed if self.headset else MOUSE_JOINT_SPEED
+        replaying = self._macro_arms() if self._macro is not None else ()
+        if replaying:
+            self._macro_step(dt)
         for arm in self.arms:
+            if any(arm is other for other in replaying):
+                continue
             if self._swirl is not None and arm is self.swirl_arm:
                 self._swirl_step(arm, dt)
                 continue
@@ -710,7 +746,8 @@ class Teleop:
         return {
             "mouse": self.mouse,
             "headset": self.headset,
-            "swirling": self.swirling,
+            "swirling": self._swirl is not None,
+            "pouring": self._macro is not None,
             "arms": [
                 {
                     "name": arm.name,
@@ -731,8 +768,15 @@ class Teleop:
 
     @property
     def swirling(self) -> bool:
-        """Whether an arm plays its preprogrammed swirl."""
-        return self._swirl is not None
+        """Whether an arm plays its preprogrammed swirl, or the arms replay the macro."""
+        return self._swirl is not None or self._macro is not None
+
+    @property
+    def button_side(self) -> str | None:
+        """The arm whose driving hand's A/X button plays the swirl or the macro; ``None``: no such button."""
+        if self.macro is not None:
+            return "left"
+        return self.swirl_motion.side if self.swirl_motion is not None else None
 
     def toggle_swirl(self) -> str:
         """Start the profile's swirl on its arm, or stop the one playing early (it fades out).
@@ -744,6 +788,8 @@ class Teleop:
         Returns:
             ``started``, ``stopping``, or ``unavailable`` (no swirl for this robot, or nothing drives the arms).
         """
+        if self.macro is not None:
+            return self.toggle_macro()
         if self.swirl_motion is None or self.swirl_arm is None or not self.drives:
             return "unavailable"
         if self._swirl is not None:
@@ -794,6 +840,8 @@ class Teleop:
         quiet = set(self._after_swirl)
         if self._swirl is not None and self.swirl_arm is not None:
             quiet |= set(self.swirl_arm.sides)
+        for arm in self._macro_arms() if self._macro is not None else ():
+            quiet |= set(arm.sides)
         return {side: c for side, c in controllers.items() if side not in quiet} if quiet else controllers
 
     def _find_swirl(self, profile: RobotProfile) -> tuple[Any, TeleopArm | None, tuple[int, ...]]:
@@ -813,6 +861,144 @@ class Teleop:
                 return None, None, ()
             index.append(found[0])
         return motion.within(0.95 * self.options.joint_speed, self.options.joint_accel), arm, tuple(index)
+
+    # ------------------------------------------------------------------
+    # Macro
+    # ------------------------------------------------------------------
+
+    def toggle_macro(self) -> str:
+        """Start the profile's recorded macro on its arms, or stop the one playing where it is.
+
+        The arms let go of the hands that held them, move to the recording's first frame (min-jerk,
+        within the joints' speed and acceleration), replay it and hold its last frame; their hands are
+        ignored until then, and grab again to move them. The grippers keep their targets throughout.
+        A joint further than :data:`~physicalai_mujoco_plugin.macro.MAX_APPROACH_DEG` from the first
+        frame refuses the macro.
+
+        Returns:
+            ``started``, ``stopped``, ``refused`` or ``unavailable``.
+        """
+        from loguru import logger  # noqa: PLC0415
+
+        from physicalai_mujoco_plugin.macro import MAX_APPROACH_DEG, approach_duration  # noqa: PLC0415
+
+        if self.macro is None or not self.drives:
+            return "unavailable"
+        if self._macro is not None:
+            self._end_macro()
+            return "stopped"
+        start = self._macro_targets()
+        distance = np.abs(self._macro_frames[0] - start)
+        far = np.flatnonzero(distance > math.radians(MAX_APPROACH_DEG))
+        if far.size:
+            self.macro_refusals += 1
+            names = ", ".join(f"{self.macro.joints[i]} {math.degrees(distance[i]):.0f} deg" for i in far)
+            logger.warning("Macro {} refused: too far from its start ({})", self.macro.name, names)
+            return "refused"
+        for arm in self._macro_arms():
+            for side in [side for side, grab in self._grabs.items() if grab.arm is arm]:
+                self._release(side)
+            self._stop_arm(arm)
+        approach = approach_duration(float(distance.max()), 0.95 * self.options.joint_speed, self.options.joint_accel)
+        self._macro = _MacroRun(start=start, approach_s=approach)
+        logger.info(
+            "Macro {}: {:.1f} s to its start, then {:.1f} s of playback", self.macro.name, approach, self.macro.duration
+        )
+        return "started"
+
+    def _macro_arms(self) -> tuple[TeleopArm, ...]:
+        arms: list[TeleopArm] = []
+        for column in self._macro_columns:
+            if not any(column.arm is arm for arm in arms):
+                arms.append(column.arm)
+        return tuple(arms)
+
+    def _macro_targets(self) -> np.ndarray:
+        """Return the macro's columns' current joint targets, model units."""
+        return np.array([self._targets(column.arm)[column.joint] for column in self._macro_columns])
+
+    def _macro_goal(self, run: _MacroRun) -> np.ndarray | None:
+        """Return the columns' targets at the run's time; ``None`` once the playback is over."""
+        from physicalai_mujoco_plugin.macro import eased_clock, min_jerk  # noqa: PLC0415
+
+        assert self.macro is not None  # noqa: S101 - only called while a macro plays
+        first = self._macro_frames[0]
+        if run.t < run.approach_s:
+            return run.start + (first - run.start) * min_jerk(run.t / run.approach_s)
+        clock = eased_clock(run.t - run.approach_s, self.macro.duration)
+        if clock is None:
+            return None
+        x = min(max(clock * self.macro.fps, 0.0), len(self._macro_frames) - 1.0)
+        i = min(int(math.floor(x)), len(self._macro_frames) - 2)
+        w = x - i
+        return self._macro_frames[i] * (1.0 - w) + self._macro_frames[i + 1] * w
+
+    def _macro_step(self, dt: float) -> None:
+        """Write the macro's joint targets for this tick; at its end the arms hold its last frame."""
+        from loguru import logger  # noqa: PLC0415
+
+        run = self._macro
+        assert run is not None  # noqa: S101 - only called while a macro plays
+        run.t += dt
+        goal = self._macro_goal(run)
+        done = goal is None
+        if goal is None:
+            goal = self._macro_frames[-1]
+        by_arm: dict[int, dict[str, float]] = {}
+        for column, start, value in zip(self._macro_columns, run.start, goal, strict=True):
+            arm = column.arm
+            low = min(float(arm.lower[column.joint]), float(start))
+            high = max(float(arm.upper[column.joint]), float(start))
+            clipped = min(max(float(value), low), high)
+            if abs(clipped - float(value)) > _MACRO_CLIP_RAD and not run.clipped:
+                run.clipped = True
+                logger.warning("Macro: {} at the end of its range; held there", arm.joints[column.joint])
+            by_arm.setdefault(id(arm), {})[arm.joints[column.joint]] = clipped
+        for arm in self._macro_arms():
+            arm.channels.write_model_targets(by_arm[id(arm)])
+            arm.written = self._targets(arm)
+        if done:
+            self._end_macro()
+
+    def _end_macro(self) -> None:
+        """Stop the macro: every arm holds where its joint targets are, and waits for its grip to open."""
+        self._macro = None
+        for arm in self._macro_arms():
+            self._after_swirl |= set(arm.sides)
+            self._sync_arm(arm)
+            arm.written = self._targets(arm)
+        self.swirls_finished += 1
+
+    def _find_macro(self, profile: RobotProfile) -> tuple[Any, tuple[_MacroColumn, ...], np.ndarray]:
+        """Return the profile's macro, where each of its columns goes, and its frames in model units."""
+        from loguru import logger  # noqa: PLC0415
+
+        from physicalai_mujoco_plugin.macro import MACROS, load_macro  # noqa: PLC0415
+
+        name = MACROS.get(profile.name) if self.options.macro else None
+        if name is None:
+            return None, (), np.zeros((0, 0))
+        macro = load_macro(name)
+        columns: list[_MacroColumn] = []
+        for joint in macro.joints:
+            found = [
+                _MacroColumn(arm, index, channel)
+                for arm in self.arms
+                for index, channel in enumerate(arm.joint_channels)
+                if arm.channels.channels[channel].name == joint
+            ]
+            if len(found) != 1:
+                logger.warning("Macro {}: no single arm joint for channel {}; the button plays the swirl", name, joint)
+                return None, (), np.zeros((0, 0))
+            columns.append(found[0])
+        frames = np.array([
+            [
+                column.arm.channels.to_model(column.arm.channels.channels[column.channel], float(value))
+                for column, value in zip(columns, row, strict=True)
+            ]
+            for row in macro.frames
+        ])
+        return macro, tuple(columns), frames
 
     # ------------------------------------------------------------------
     # Controllers

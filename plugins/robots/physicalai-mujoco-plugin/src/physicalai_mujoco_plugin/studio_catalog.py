@@ -718,6 +718,10 @@ class MuJoCoHeadsetLeaderPayload(BaseModel):
         default="so101", description="The real robot it leads, by its MuJoCo twin (the joints and frame it solves for)"
     )
     bimanual: bool = Field(default=False, description="Two arms, left_ and right_ (SO-101, reBot B601, WidowX AI)")
+    stand: Literal["behind", "front"] = Field(
+        default="behind",
+        description="Where you stand: behind the robot looking where it looks, or in front of it facing the arms",
+    )
     name: str = Field(
         default=DEFAULT_HEADSET_LEADER_NAME,
         min_length=1,
@@ -771,7 +775,13 @@ def _headset_payload(payload: Any) -> MuJoCoHeadsetLeaderPayload:  # noqa: ANN40
 
 
 def _headset_options(payload: MuJoCoHeadsetLeaderPayload) -> list[str]:
-    return ["--profile", payload.profile, *(["--bimanual"] if payload.bimanual else []), f"--name={payload.name}"]
+    return [
+        "--profile",
+        payload.profile,
+        *(["--bimanual"] if payload.bimanual else []),
+        *(["--front"] if payload.stand == "front" else []),
+        f"--name={payload.name}",
+    ]
 
 
 def headset_leader_argv(*, scene: str, payload: Any, seed: int | None) -> list[str]:  # noqa: ANN401

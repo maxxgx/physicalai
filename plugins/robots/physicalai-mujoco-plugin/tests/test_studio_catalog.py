@@ -544,6 +544,21 @@ class TestHeadsetLeaderDefinition:
         parsed = _build_parser().parse_args(argv[3:])  # the headset command takes every flag
         assert (parsed.profile, parsed.bimanual, parsed.name, parsed.dashboard_port) == ("rebot_b601", True, "vr-1", 0)
 
+    def test_standing_in_front_starts_the_leader_with_front(self) -> None:
+        launch = _definitions()[3].simulation
+        assert launch is not None
+        assert MuJoCoHeadsetLeaderPayload().stand == "behind"
+        assert "--front" not in launch.argv(launch.default_scene, MuJoCoHeadsetLeaderPayload())
+        payload = MuJoCoHeadsetLeaderPayload(profile="openarm_physicalai", stand="front", name="vr-1")
+        argv = launch.argv(launch.default_scene, payload)
+        assert argv[4:8] == ["--profile", "openarm_physicalai", "--front", "--name=vr-1"]
+        assert launch.standalone_argv(launch.default_scene, payload) == [
+            "physicalai-mujoco", "headset", "--profile", "openarm_physicalai", "--front", "--name=vr-1",
+            "--http-port", "8097",
+        ]  # fmt: skip
+        with pytest.raises(ValueError, match="stand"):
+            MuJoCoHeadsetLeaderPayload(stand="side")  # type: ignore[arg-type]
+
 
 def test_an_older_studio_plugin_still_registers_the_catalog() -> None:
     import dataclasses  # noqa: PLC0415

@@ -1490,11 +1490,17 @@ def _add_headset_parser(sub: argparse._SubParsersAction) -> None:  # type: ignor
     headset.add_argument(
         "--motion-scale", type=float, default=1.0, help="Gripper metres per controller metre (default: 1)"
     )
-    headset.add_argument(
+    stand = headset.add_mutually_exclusive_group()
+    stand.add_argument(
         "--facing",
         type=float,
         default=None,
         help="Heading the operator faces, degrees in the robot's frame (0: the way the arm faces; 180: facing the arm)",
+    )
+    stand.add_argument(
+        "--front",
+        action="store_true",
+        help="Stand in front of the robot, facing it: --facing 180, and each hand drives the arm on its own side",
     )
     headset.add_argument(
         "--name",
@@ -1566,7 +1572,8 @@ def headset_options(args: argparse.Namespace) -> HeadsetOptions:
         joint_speed=math.radians(args.max_joint_speed),
         motion_scale=args.motion_scale,
         gripper_takeover=True,
-        facing=None if args.facing is None else math.radians(args.facing),
+        facing=math.pi if getattr(args, "front", False) else None if args.facing is None else math.radians(args.facing),
+        swap_sides=bool(getattr(args, "front", False)),
         stick_roll_speed=math.radians(args.stick_roll_speed),
         stop_on_release=True,
         hold_posture=True,

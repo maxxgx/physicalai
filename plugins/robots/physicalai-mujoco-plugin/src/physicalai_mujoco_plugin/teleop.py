@@ -52,6 +52,8 @@ if TYPE_CHECKING:
     from physicalai_mujoco_plugin.profiles import EndEffector, RobotProfile
 
 Side = Literal["left", "right"]
+_OTHER_SIDE = {"left": "right", "right": "left"}
+"""The arm side a controller drives with ``HeadsetOptions.swap_sides``, by the hand that holds it."""
 
 MOUSE_JOINT_SPEED = 3.0
 """Fastest a joint target moves after a viewer handle, rad/s (m/s for slides)."""
@@ -86,7 +88,12 @@ EYE_ABOVE_SHOULDERS = 0.27
 EYE_ABOVE_ARM = 0.15
 """How far above the arm's highest joint at home the eyes stay at least (an arm whose elbow stands up)."""
 GRIPPER_CATCH = 0.05
-"""How close the trigger comes to the gripper's opening before it takes the gripper over (``gripper_takeover``)."""
+"""How close the trigger comes to the gripper's opening to take the gripper over at once (``gripper_takeover``)."""
+GRIPPER_MOVE = 0.03
+"""How far, as a share of its travel, the trigger moves from where it was when the grip closed before it takes the
+gripper over anyway, easing the gripper to it (``gripper_takeover``)."""
+GRIPPER_EASE_S = 0.25
+"""Seconds an eased takeover takes over the gripper's full travel; a shorter way takes as much less."""
 
 
 @dataclass(frozen=True)
@@ -105,8 +112,9 @@ class HeadsetOptions:
     motion_scale: float = 1.0
     """Metres the tool point moves per metre the controller moves."""
     gripper_takeover: bool = False
-    """The trigger moves the gripper only while the grip holds the tool point, and only once the trigger
-    has come within ``GRIPPER_CATCH`` of the gripper's opening, so taking hold never snaps it."""
+    """The trigger moves the gripper only while the grip holds the tool point, and only once it takes the
+    gripper over: by meeting or passing its opening, or by moving more than ``GRIPPER_MOVE`` since the
+    grip closed, when the gripper eases to it. Taking hold never snaps the gripper."""
     facing: float | None = None
     """Heading the operator faces in the robot's world frame, rad (0: along +x); ``None`` faces the workspace."""
     stick_roll_speed: float = 0.0
@@ -141,6 +149,11 @@ class HeadsetOptions:
     smoothing_beta: float = 0.0
     """How much the filter's cutoff rises with the hand's speed, per m/s (rotation counts as
     ``orientation_weight`` metres per radian): fast moves get less lag."""
+    swap_sides: bool = False
+    """The controller in the operator's left hand drives the robot's right arm and the other the left:
+    the hands take the arms on their own side for an operator who faces the robot (``facing`` = pi),
+    as with a GELLO in front of the arms. Every per-controller path follows (grabs, hover, trigger,
+    thumbstick roll); what the page is told about its controllers stays by the hand that holds them."""
 
 
 def _vector(values: np.ndarray) -> tuple[float, float, float]:
@@ -262,6 +275,10 @@ class TeleopArm:
     """The trigger has taken the gripper over since the tool point was grabbed (``gripper_takeover``)."""
     gripper_side: int = 0
     """Which side of the gripper's opening the trigger was on last tick, until it catches: +1 more open, -1 less."""
+    gripper_start: float | None = None
+    """The opening the trigger asked for when the grip closed (or since the takeover was reset), until it catches."""
+    gripper_easing: bool = False
+    """The trigger took the gripper over by moving, away from its opening: the gripper eases to it, then follows."""
     velocity: np.ndarray | None = None
     """Speed of each joint target over the last tick, rad/s, while ``HeadsetOptions.joint_accel`` limits it."""
 
@@ -651,7 +668,11 @@ class Teleop:
         Returns:
             ``{"hover": {side: index}, "held": {side: index}}``.
         """
-        return {"hover": dict(self._hover), "held": {side: grab.point for side, grab in self._grabs.items()}}
+        hand = _OTHER_SIDE if self.options.swap_sides else {}
+        return {
+            "hover": {hand.get(side, side): point for side, point in self._hover.items()},
+            "held": {hand.get(side, side): grab.point for side, grab in self._grabs.items()},
+        }
 
     def status(self) -> dict[str, Any]:
         """Return the inputs and each arm's target, for the viewer panel and ``GET /health``.
@@ -687,7 +708,7 @@ class Teleop:
         With ``stick_roll_speed``, the thumbstick of a controller holding a tool point turns it about
         the arm's last joint, on top of the controller's own turn.
         """
-        controllers = self._smoothed(controllers, dt)
+        controllers = self._smoothed(self._by_arm_side(controllers), dt)
         for side in list(self._grabs):
             controller = controllers.get(side)
             if controller is None or controller.squeeze < GRIP_OFF:
@@ -716,13 +737,19 @@ class Teleop:
                     turn = _without_twist(turn, grab.twist_axis, self.options.twist_scale)
                 rotation = turn @ grab.target_rot
                 self._move_tool(grab.arm, position, rotation @ self._stick_roll(side, grab, controller.stick, dt))
-                openings.update(self._held_opening(grab.arm, 1.0 - controller.trigger))
+                openings.update(self._held_opening(grab.arm, 1.0 - controller.trigger, dt))
             else:
                 grab.arm.joint_targets[grab.joint] = position
                 grab.arm.dirty = True
         for arm in self.arms:
             if arm.name in openings:
                 arm.opening = openings[arm.name]
+
+    def _by_arm_side(self, controllers: Mapping[str, Controller]) -> Mapping[str, Controller]:
+        """Return the controllers keyed by the arm side they drive: their own, or the other with ``swap_sides``."""
+        if not self.options.swap_sides:
+            return controllers
+        return {_OTHER_SIDE.get(side, side): controller for side, controller in controllers.items()}
 
     def _smoothed(self, controllers: Mapping[str, Controller], dt: float) -> Mapping[str, Controller]:
         """Return the controllers with their poses through the One Euro filter (``smoothing``); as given without it."""
@@ -779,35 +806,52 @@ class Teleop:
             axis = -axis
         return tool_rot.T @ axis
 
-    def _held_opening(self, arm: TeleopArm, wanted: float) -> dict[str, float]:
+    def _held_opening(self, arm: TeleopArm, wanted: float, dt: float) -> dict[str, float]:
         """Return the opening the trigger of the controller holding *arm*'s tool point sets, by arm name.
 
         With ``gripper_takeover``, none until the trigger has caught up with the gripper.
         """
         if not self.options.gripper_takeover:
             return {arm.name: wanted}
-        opening = self._take_gripper(arm, wanted)
+        opening = self._take_gripper(arm, wanted, dt)
         return {} if opening is None else {arm.name: opening}
 
     @staticmethod
-    def _take_gripper(arm: TeleopArm, wanted: float) -> float | None:
-        """Return the gripper opening the trigger asks for once it has caught up with the gripper, else ``None``.
+    def _take_gripper(arm: TeleopArm, wanted: float, dt: float) -> float | None:
+        """Return the gripper opening the trigger sets once it has taken the gripper over, else ``None``.
 
-        The trigger catches the gripper when it comes within ``GRIPPER_CATCH`` of its opening or passes it
-        from either side between two ticks, so a quick squeeze takes over without hunting for the point.
+        The trigger takes the gripper at once when it comes within ``GRIPPER_CATCH`` of its opening or
+        passes it from either side between two ticks. It also takes it as soon as it moves more than
+        ``GRIPPER_MOVE`` from where it was when the grip closed: the gripper then eases from its opening
+        to the trigger (its full travel in ``GRIPPER_EASE_S``) and follows it from there, so it never
+        snaps. A trigger left where it was leaves the gripper alone, so a squeezing gripper keeps its
+        squeeze when the hand takes the arm over.
         """
         if arm.gripper is None:
             return None
+        gripper = arm.gripper
+        span = gripper.opened - gripper.closed
+        target = float(arm.channels.model_targets()[gripper.channel])
+        now = min(max((target - gripper.closed) / span, 0.0), 1.0) if span else 0.0
         if not arm.gripper_caught:
-            gripper = arm.gripper
-            span = gripper.opened - gripper.closed
-            target = float(arm.channels.model_targets()[gripper.channel])
-            now = min(max((target - gripper.closed) / span, 0.0), 1.0) if span else 0.0
+            if arm.gripper_start is None:
+                arm.gripper_start = wanted
             side = 1 if wanted > now else -1
             crossed = arm.gripper_side not in (0, side)
-            arm.gripper_caught = crossed or abs(wanted - now) <= GRIPPER_CATCH
+            if crossed or abs(wanted - now) <= GRIPPER_CATCH:
+                arm.gripper_caught = True
+            elif abs(wanted - arm.gripper_start) > GRIPPER_MOVE:
+                arm.gripper_caught = arm.gripper_easing = True
             arm.gripper_side = side
-        return wanted if arm.gripper_caught else None
+            if not arm.gripper_caught:
+                return None
+        if not arm.gripper_easing:
+            return wanted
+        step = dt / GRIPPER_EASE_S
+        if abs(wanted - now) <= step:
+            arm.gripper_easing = False
+            return wanted
+        return now + (step if wanted > now else -step)
 
     def _nearest_point(self, data: mujoco.MjData, position: np.ndarray) -> int | None:
         """Return the free grab point nearest *position* within ``HOVER_RADIUS_M``, or ``None``."""
@@ -844,8 +888,9 @@ class Teleop:
                 arm.posture = self._targets(arm).copy()
             arm.tool_held = True
             arm.snap = False
-            arm.gripper_caught = False
+            arm.gripper_caught = arm.gripper_easing = False
             arm.gripper_side = 0
+            arm.gripper_start = None
             roll_axis = self._roll_axis(arm, data)
             twist_axis = None if roll_axis is None else target_rot @ roll_axis
             roll_axis = roll_axis if self.options.stick_roll_speed else None
@@ -901,8 +946,9 @@ class Teleop:
         arm.target_pos, arm.target_rot = self._tool(arm, self._targets(arm))
         arm.goal = None
         arm.opening = None  # the gripper keeps its target
-        arm.gripper_caught = False
+        arm.gripper_caught = arm.gripper_easing = False
         arm.gripper_side = 0
+        arm.gripper_start = None
         arm.dirty = arm.released = arm.moving = arm.snap = False
         arm.reached = True
 
@@ -917,8 +963,9 @@ class Teleop:
             self._rolls.pop(side, None)  # _sync_arm drops the grab itself
         for arm in chosen:
             self._sync_arm(arm)
-            arm.gripper_caught = False
+            arm.gripper_caught = arm.gripper_easing = False
             arm.gripper_side = 0
+            arm.gripper_start = None
         self._hover.clear()
 
     # ------------------------------------------------------------------

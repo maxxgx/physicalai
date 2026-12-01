@@ -21,7 +21,7 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 
-from physicalai_mujoco_plugin import headset_leader
+from physicalai_mujoco_plugin import headset_leader, teleop
 from physicalai_mujoco_plugin.headset_dashboard import latency_markdown, panel_markdown
 from physicalai_mujoco_plugin.headset_leader import HeadsetLeader
 from physicalai_mujoco_plugin.virtual_leader import MuJoCoHeadsetLeader
@@ -158,6 +158,30 @@ def test_a_squeeze_jumping_past_the_gripper_takes_it_over(rebot: tuple[HeadsetLe
     headset.hold((0.0, 1.0, -0.3), trigger=1.0)  # one quick squeeze, past the gripper in a single tick
     _ticks(leader, 3)
     assert _pose(leader)[-1] == pytest.approx(0.0, abs=1e-6)  # caught on the way: it follows the trigger
+
+
+def test_a_trigger_that_moves_takes_the_gripper_over_and_eases_it_there(
+    rebot: tuple[HeadsetLeader, _FakeHeadset],
+) -> None:
+    leader, headset = rebot
+    closed_ish = -60.0  # degrees of the driver's gripper: -270 open, 0 closed
+    leader.exchange([0.0, -60.0, -90.0, 30.0, 0.0, 0.0, closed_ish])
+    headset.hold((0.0, 1.0, -0.3), trigger=0.0)  # gripped with the trigger loose, far from the gripper: it waits
+    _ticks(leader, 5)
+    assert _pose(leader)[-1] == pytest.approx(closed_ish)
+    headset.hold((0.0, 1.0, -0.3), trigger=0.02)  # a twitch inside the deadband: still nothing
+    _ticks(leader, 3)
+    assert _pose(leader)[-1] == pytest.approx(closed_ish)
+    headset.hold((0.0, 1.0, -0.3), trigger=0.1)  # the trigger moves: it takes over, no full press needed
+    _ticks(leader, 1)
+    first = _pose(leader)[-1]
+    step = 270.0 * DT / teleop.GRIPPER_EASE_S
+    assert first == pytest.approx(closed_ish - step, abs=1e-6)  # one step of the ease toward the trigger, no snap
+    _ticks(leader, 60)
+    assert _pose(leader)[-1] == pytest.approx(-0.9 * 270.0, abs=1e-6)  # there: it follows the trigger
+    headset.hold((0.0, 1.0, -0.3), trigger=1.0)
+    _ticks(leader, 1)
+    assert _pose(leader)[-1] == pytest.approx(0.0, abs=1e-6)
 
 
 def test_a_takeover_starts_the_gripper_from_its_command_not_its_reading(
@@ -763,6 +787,36 @@ def test_the_physicalai_openarm_leader_publishes_that_followers_joints_and_moves
     _ticks(leader, 2)
     assert leader.teleop.held == frozenset({"openarm_right_ee_base_link"})
     np.testing.assert_allclose(_pose(leader)[:8], follower[:8], atol=1e-6)  # the free left arm does not move
+
+
+def test_in_front_each_hand_drives_the_arm_on_its_side_and_moves_as_seen_from_the_front() -> None:
+    from physicalai_mujoco_plugin.__main__ import _build_parser, headset_options  # noqa: PLC0415
+
+    options = headset_options(_build_parser().parse_args(["headset", "--profile", "openarm_physicalai", "--front"]))
+    assert options.swap_sides and options.facing == pytest.approx(np.pi)
+    with pytest.raises(SystemExit):  # one way to say where the operator stands
+        _build_parser().parse_args(["headset", "--front", "--facing", "90"])
+    leader = HeadsetLeader("openarm_physicalai", options=options, xr_port=None, dashboard_port=None)
+    leader._load()  # noqa: SLF001
+    headset = _FakeHeadset()
+    leader.xr = headset  # type: ignore[assignment]
+    follower = [10.0, 5.0, 0.0, 60.0, 0.0, 0.0, 0.0, 30.0, -10.0, -5.0, 0.0, 60.0, 0.0, 0.0, 0.0, -30.0]
+    leader.exchange(follower, owner="studio")
+    # WebXR: +x is the operator's right, -z ahead (toward the robot), +y up.
+    headset.hold((0.3, 1.0, -0.3), side="right")
+    _ticks(leader, 2)
+    tele = leader.teleop
+    assert tele.held == frozenset({"openarm_left_ee_base_link"})  # the right hand takes the robot's left arm
+    assert set(tele.grab_state()["held"]) == {"right"}  # the page still hears about the hand that holds it
+    arm = tele.arm("openarm_left_ee_base_link")
+    assert arm is not None
+    start = arm.target_pos.copy()
+    headset.hold((0.3, 1.0, -0.35), side="right")  # 5 cm toward the robot
+    _ticks(leader, 1)
+    np.testing.assert_allclose(arm.target_pos - start, [-0.05, 0.0, 0.0], atol=1e-6)  # toward its base
+    headset.hold((0.25, 1.0, -0.35), side="right")  # and 5 cm to the operator's left
+    _ticks(leader, 1)
+    np.testing.assert_allclose(arm.target_pos - start, [-0.05, -0.05, 0.0], atol=1e-6)  # the robot's -y
 
 
 def test_the_leader_refuses_a_two_arm_follower_in_raw_ticks() -> None:

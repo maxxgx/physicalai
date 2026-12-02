@@ -6,12 +6,13 @@
 Swirling one vial and pouring it into the other is the same every time, and hard to teleoperate, so
 the leader replays it: it first moves both arms to where the recording starts (a min-jerk path,
 within the joints' speed), then plays the recorded joint targets at their own pace, easing in and
-out of the playback, and holds the last frame. The grippers keep whatever they hold.
+out of the playback, and hands the arms back to the operator at the last frame. Both grippers close
+fully for the whole replay, so the vials stay squeezed whatever the grip was when it started.
 
 The OpenArm pour comes from the operators' own recording: Studio dataset ``vial-handling-v3``,
-episode 5, from just after the right gripper closed on its vial and lifted it (9.8 s) to just before
-the left arm went down to place (20.3 s), arm joints only, smoothed over 5 frames (see the file's
-``source``).
+episode 5, from just after the right gripper closed on its vial and lifted it (9.8 s) to the end of
+the pour (18.8 s), with the left vial still tilted over the right one: the operator turns it upright
+and places both. Arm joints only, smoothed over 5 frames (see the file's ``source``).
 """
 
 from __future__ import annotations
@@ -56,7 +57,7 @@ class JointMacro:
     def at(self, t: float) -> np.ndarray:
         """Return the positions at *t* seconds into the recording, linearly between frames, held at both ends."""
         x = min(max(t * self.fps, 0.0), len(self.frames) - 1.0)
-        i = min(int(math.floor(x)), len(self.frames) - 2)
+        i = min(math.floor(x), len(self.frames) - 2)
         w = x - i
         return self.frames[i] * (1.0 - w) + self.frames[i + 1] * w
 

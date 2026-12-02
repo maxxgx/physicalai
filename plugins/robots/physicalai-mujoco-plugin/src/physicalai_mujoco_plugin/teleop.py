@@ -871,7 +871,8 @@ class Teleop:
 
         The arms let go of the hands that held them, move to the recording's first frame (min-jerk,
         within the joints' speed and acceleration), replay it and hold its last frame; their hands are
-        ignored until then, and grab again to move them. The grippers keep their targets throughout.
+        ignored until then, and a grip held or closed afterwards drives them again. Both grippers close
+        fully as it starts (eased) and stay closed.
         A joint further than :data:`~physicalai_mujoco_plugin.macro.MAX_APPROACH_DEG` from the first
         frame refuses the macro.
 
@@ -929,7 +930,7 @@ class Teleop:
         if clock is None:
             return None
         x = min(max(clock * self.macro.fps, 0.0), len(self._macro_frames) - 1.0)
-        i = min(int(math.floor(x)), len(self._macro_frames) - 2)
+        i = min(math.floor(x), len(self._macro_frames) - 2)
         w = x - i
         return self._macro_frames[i] * (1.0 - w) + self._macro_frames[i + 1] * w
 
@@ -956,15 +957,34 @@ class Teleop:
             by_arm.setdefault(id(arm), {})[arm.joints[column.joint]] = clipped
         for arm in self._macro_arms():
             arm.channels.write_model_targets(by_arm[id(arm)])
+            self._close_gripper(arm, dt)
             arm.written = self._targets(arm)
         if done:
             self._end_macro()
 
+    @staticmethod
+    def _close_gripper(arm: TeleopArm, dt: float) -> None:
+        """Move the arm's gripper target toward fully closed, its full travel in ``GRIPPER_EASE_S``.
+
+        The vials stay squeezed through the swirl and the pour, whatever the grip was at the hand-over.
+        """
+        if arm.gripper is None:
+            return
+        gripper = arm.gripper
+        now = float(arm.channels.model_targets()[gripper.channel])
+        step = abs(gripper.opened - gripper.closed) * dt / GRIPPER_EASE_S
+        value = gripper.closed if abs(gripper.closed - now) <= step else now + (step if gripper.closed > now else -step)
+        arm.channels.write_model_target(gripper.channel, value)
+
     def _end_macro(self) -> None:
-        """Stop the macro: every arm holds where its joint targets are, and waits for its grip to open."""
+        """Stop the macro and hand the arms back: they hold where their joint targets are, grippers closed.
+
+        A grip held as it ends takes its arm's tool point at once, from where the hand is then (no
+        jump), so the operator carries on straight from the pour; the trigger takes the gripper over
+        by the usual rules.
+        """
         self._macro = None
         for arm in self._macro_arms():
-            self._after_swirl |= set(arm.sides)
             self._sync_arm(arm)
             arm.written = self._targets(arm)
         self.swirls_finished += 1

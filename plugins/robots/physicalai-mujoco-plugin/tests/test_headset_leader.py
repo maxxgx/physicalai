@@ -1042,7 +1042,7 @@ def _grippers(leader: HeadsetLeader) -> list[int]:
     return [i for i, name in enumerate(leader.joint_names) if "gripper" in name]
 
 
-def test_the_macro_moves_to_its_start_replays_it_and_holds_its_last_frame() -> None:
+def test_the_macro_moves_to_its_start_replays_it_with_closed_grippers_and_hands_over() -> None:
     from physicalai_mujoco_plugin.macro import eased_clock  # noqa: PLC0415
 
     leader, headset, _ = _openarm(front=True, macro=True)
@@ -1051,7 +1051,6 @@ def test_the_macro_moves_to_its_start_replays_it_and_holds_its_last_frame() -> N
     tele = leader.teleop
     macro = tele.macro
     columns, grippers = _macro_columns(leader), _grippers(leader)
-    start = _pose(leader)
     headset.presses = 1
     _ticks(leader, 1)
     assert tele.swirling and tele.status()["pouring"] and headset.swirl == ("right", True)
@@ -1065,31 +1064,35 @@ def test_the_macro_moves_to_its_start_replays_it_and_holds_its_last_frame() -> N
         headset.hold((0.5, 1.2, -0.6), side="right")  # the hand moves and grips: ignored
         _ticks(leader, 1)
         pose = _pose(leader)
-        assert np.max(np.abs(pose - previous)) <= speed + 1e-6  # within the joints' speed
-        np.testing.assert_allclose(pose[grippers], start[grippers], atol=1e-6)  # the grippers keep theirs
+        assert np.max(np.abs(pose[columns] - previous[columns])) <= speed + 1e-6  # within the joints' speed
         previous = pose
     _ticks(leader, 2)
     np.testing.assert_allclose(_pose(leader)[columns], macro.frames[0], atol=0.5)  # at the recording's start
+    closed = np.array([arm.gripper.closed for arm in tele.arms if arm.gripper is not None])
+    model = np.array([arm.channels.model_targets()[arm.gripper.channel] for arm in tele.arms if arm.gripper])
+    np.testing.assert_allclose(model, closed, atol=1e-6)  # both grippers squeeze fully
     # Playback: the recorded frames, on the eased clock.
     played = 0.0
     while tele._macro is not None:  # noqa: SLF001
         headset.hold((0.5, 1.2, -0.6), side="right")
         _ticks(leader, 1)
         pose = _pose(leader)
-        np.testing.assert_allclose(pose[grippers], start[grippers], atol=1e-6)
+        np.testing.assert_allclose(pose[grippers], previous[grippers], atol=1e-6)  # and stay closed
         played = tele._macro.t - approach if tele._macro is not None else played  # noqa: SLF001
         clock = eased_clock(played, macro.duration)
         if tele._macro is not None and clock is not None:  # noqa: SLF001
             np.testing.assert_allclose(pose[columns], macro.at(clock), atol=1e-3)
     assert not tele.swirling and headset.swirl == ("right", False)
-    np.testing.assert_allclose(_pose(leader)[columns], macro.frames[-1], atol=1e-3)  # holds the last frame
-    _ticks(leader, 20)  # the grip still held: nothing grabs until it opens
-    np.testing.assert_allclose(_pose(leader)[columns], macro.frames[-1], atol=1e-3)
-    headset.hold((0.5, 1.2, -0.6), side="right", squeeze=0.0)
+    end = _pose(leader)
+    np.testing.assert_allclose(end[columns], macro.frames[-1], atol=1e-3)  # stops at the end of the pour
+    np.testing.assert_allclose(end[grippers], previous[grippers], atol=1e-6)  # grippers still closed
+    headset.hold((0.5, 1.2, -0.6), side="right")  # the grip still held takes the arm at once
     _ticks(leader, 1)
-    headset.hold((0.5, 1.2, -0.6), side="right")
-    _ticks(leader, 1)
-    assert tele.held == frozenset({"openarm_left_ee_base_link"})  # a new grip takes it again
+    assert tele.held == frozenset({"openarm_left_ee_base_link"})
+    np.testing.assert_allclose(_pose(leader), end, atol=1e-3)  # from where the hand is: no jump
+    headset.hold((0.5, 1.25, -0.6), side="right")
+    _ticks(leader, 10)
+    assert np.max(np.abs(_pose(leader)[columns] - end[columns])) > 0.1  # and the hand drives it
 
 
 def test_a_second_press_stops_the_macro_where_it_is() -> None:

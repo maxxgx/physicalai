@@ -202,9 +202,21 @@ def test_a_takeover_starts_the_gripper_from_its_command_not_its_reading(
     measured = [10.0, -40.0, -60.0, 20.0, 5.0, -15.0, -80.0]  # the fingers stop on an object at -80
     commanded = [11.0, -41.0, -61.0, 21.0, 6.0, -14.0, 0.0]  # while the model squeezes it closed
     reply = leader.exchange(measured, commanded=commanded)
-    # The arm starts where it measures; the gripper keeps squeezing, so the object is not let go.
-    np.testing.assert_allclose(reply["joint_positions"][:6], measured[:6], atol=1e-6)
+    # The gripper keeps squeezing, so the object is not let go; the arm, 1 deg below its command, keeps its
+    # command too, so it does not sag at the takeover.
+    np.testing.assert_allclose(reply["joint_positions"][:6], commanded[:6], atol=1e-6)
     assert reply["joint_positions"][-1] == pytest.approx(0.0, abs=1e-6)
+
+
+def test_a_takeover_starts_a_joint_far_from_its_command_where_it_measures(
+    rebot: tuple[HeadsetLeader, _FakeHeadset],
+) -> None:
+    leader, _ = rebot
+    measured = [10.0, -40.0, -60.0, 20.0, 5.0, -15.0, -80.0]
+    commanded = [11.0, -30.0, -61.0, 21.0, 6.0, -14.0, 0.0]  # the shoulder was pushed 10 deg off its command
+    reply = leader.exchange(measured, commanded=commanded)
+    assert reply["joint_positions"][1] == pytest.approx(-40.0, abs=1e-6)  # measured: far from the command
+    assert reply["joint_positions"][0] == pytest.approx(11.0, abs=1e-6)  # commanded: within 2 deg
 
 
 def test_targets_follow_a_follower_moved_by_something_else(

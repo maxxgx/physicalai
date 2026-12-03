@@ -77,6 +77,10 @@ RESYNC_AFTER_S = 1.0
 READ_GAP_S = 0.5
 """Studio reads the leader only while it teleoperates: reads that resume after a longer gap start from the follower.
 It is also the lease of the follower that reads: another follower is refused until it lapses."""
+SEED_FROM_COMMAND = 2.0
+"""A takeover starts a joint from the follower's last command when that lies within this (public units) of
+the measured joint: an arm without gravity compensation hangs a little below its command, and starting
+from the measured pose would let it sag at the takeover. Further off (pushed, blocked), it starts measured."""
 SEED_TOLERANCE = 1.0
 """Furthest, in public units (degrees, or normalized units of ±100), a follower's measured joint may lie
 outside what the twin can take: the targets start where the twin puts it, so a larger gap would be a jump."""
@@ -549,23 +553,28 @@ class HeadsetLeader:
         A pose the twin cannot take within ``SEED_TOLERANCE`` (outside its joint ranges) gives no
         targets and a fault instead: the twin would clip it, and the arm would jump to the clipped pose.
         With *commanded* (the follower's last action), each gripper starts from its command instead: a
-        gripper squeezing an object measures more open than it is told, and starting there lets go.
+        gripper squeezing an object measures more open than it is told, and starting there lets go. Each
+        other joint starts from its command too when that lies within ``SEED_FROM_COMMAND`` of the measured
+        joint (the arm holds where it is held, without sagging by its tracking error), else from the
+        measured joint.
         """
         sim, teleop = self.sim, self.teleop
         assert sim is not None  # noqa: S101 - loaded before serving
         seed, grippers = follower, []
         if commanded is not None and len(commanded) == len(follower):
+            command = np.asarray(commanded, dtype=np.float64)
             grippers = self._gripper_indices()
-            if grippers:
-                seed = follower.copy()
-                seed[grippers] = np.asarray(commanded, dtype=np.float64)[grippers]
+            seed = follower.copy()
+            close = np.isfinite(command) & (np.abs(command - follower) <= SEED_FROM_COMMAND)
+            seed[close] = command[close]
+            seed[grippers] = command[grippers]
         for channels, values in self._split(seed):
             channels.write(values)
         taken = self._public_targets()
-        # A gripper's command may lie past what the twin can show (squeezing past closed); only the joints
-        # it measures must be within reach.
+        # A gripper's command may lie past what the twin can show (squeezing past closed); only the other
+        # joints must be within reach of where they were seeded.
         joints = [i for i in range(len(follower)) if i not in set(grippers)]
-        if self._unreachable(follower[joints], taken[joints], indices=joints):
+        if self._unreachable(seed[joints], taken[joints], indices=joints):
             return
         self.fault = None
         self.targets = taken

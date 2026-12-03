@@ -107,6 +107,9 @@ component_registry.register(
     "stack_observation_history", "physicalai.inference.preprocessors.observation_history.StackObservationHistory"
 )
 component_registry.register("normalize", "physicalai.inference.preprocessors.StatsNormalizer")
+component_registry.register(
+    "relative_rtc_prefix", "physicalai.inference.preprocessors.relative_rtc_prefix.RelativeRTCPrefixPreprocessor"
+)
 component_registry.register("resize", "physicalai.inference.preprocessors.ResizePreprocessor")
 component_registry.register("smolvla_resize", "physicalai.inference.preprocessors.ResizeSmolVLA")
 component_registry.register("new_line", "physicalai.inference.preprocessors.NewLinePreprocessor")

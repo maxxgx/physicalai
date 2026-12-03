@@ -30,6 +30,7 @@ from physicalai.inference.constants import (
     RTC_MAX_GUIDANCE_WEIGHT,
     STATE,
 )
+from physicalai.inference.preprocessors.relative_rtc_prefix import RelativeRTCPrefixPreprocessor
 from physicalai.runtime.execution.base import Execution, WorkerDiedError
 
 if TYPE_CHECKING:
@@ -152,6 +153,7 @@ class RTCExecution(Execution):
 
         self._rtc_queue: RTCActionQueue | None = None
         self._model: InferenceModel | None = None
+        self._relative_rtc = False
 
         # Discovered/inferred state: the configured size until start() resolves one
         self._chunk_size: int = chunk_size if chunk_size is not None else 50
@@ -344,6 +346,9 @@ class RTCExecution(Execution):
 
         self._model = model
         self._rtc_queue = action_queue
+        self._relative_rtc = any(
+            isinstance(processor, RelativeRTCPrefixPreprocessor) for processor in getattr(model, "preprocessors", ())
+        )
 
         # Infer chunk_size afresh: a restart may bring a model with another size.
         self._chunk_size_discovered = 0
@@ -795,7 +800,7 @@ class RTCExecution(Execution):
                 dtype=np.float32,
             )
             # Suppress correction on the first step since there's no real previous trajectory
-            max_guidance_weight = 1e-8
+            max_guidance_weight = 0.0 if self._relative_rtc else 1e-8
             execution_horizon = 1
             delay = 0
         else:

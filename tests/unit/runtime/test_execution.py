@@ -516,21 +516,28 @@ class TestRTCExecutionValidation:
         with pytest.raises(ValueError, match="at most half the chunk size"):
             ex.start(_rtc_model(chunk_size=20), RTCActionQueue())
 
-    def test_delay_clamped_to_execution_horizon(self) -> None:
+    @pytest.mark.parametrize(
+        ("relative", "remaining", "expected_horizon"), [(False, 20, 5), (False, 2, 2), (True, 20, 5), (True, 2, 2)]
+    )
+    def test_delay_clamped_to_execution_horizon(self, relative: bool, remaining: int, expected_horizon: int) -> None:
         from physicalai.runtime import RTCActionQueue, RTCExecution
 
         tracker = MagicMock()
         tracker.compute_delay.return_value = 99
         queue = RTCActionQueue()
-        queue.push_chunk(np.zeros((20, 3), dtype=np.float32))
+        queue.push_chunk(np.ones((remaining, 3), dtype=np.float32))
         ex = RTCExecution(chunk_size=20, execution_horizon=5, fps=30.0, latency_tracker=tracker)
         ex._rtc_queue = queue  # noqa: SLF001
+        ex._relative_rtc = relative  # noqa: SLF001
 
         inputs, _ = ex._inject_rtc_inputs({})  # noqa: SLF001
 
-        assert int(inputs["inference_delay"]) == 5
+        assert int(inputs["inference_delay"]) == expected_horizon
+        assert int(inputs["execution_horizon"]) == expected_horizon
+        assert not inputs["prev_chunk_left_over"][:, remaining:].any()
 
-    def test_delay_zero_when_no_previous_chunk(self) -> None:
+    @pytest.mark.parametrize(("relative", "expected_guidance"), [(False, 1e-8), (True, 0.0)])
+    def test_delay_zero_when_no_previous_chunk(self, relative: bool, expected_guidance: float) -> None:
         """With guidance suppressed there is no horizon to spend on delay."""
         from physicalai.runtime import RTCActionQueue, RTCExecution
 
@@ -538,14 +545,14 @@ class TestRTCExecutionValidation:
         tracker.compute_delay.return_value = 99
         ex = RTCExecution(chunk_size=20, execution_horizon=5, fps=30.0, latency_tracker=tracker)
         ex._rtc_queue = RTCActionQueue()  # noqa: SLF001
+        ex._relative_rtc = relative  # noqa: SLF001
 
         inputs, _ = ex._inject_rtc_inputs({"state": np.zeros((1, 3), dtype=np.float32)})  # noqa: SLF001
 
         assert int(inputs["inference_delay"]) == 0
-        # The first chunk has no real predecessor, so guidance is suppressed with
-        # the smallest values the model still accepts rather than exact zeros.
+        # Keep a valid positive horizon but apply no guidance without a predecessor.
         assert int(inputs["execution_horizon"]) == 1
-        assert float(inputs["max_guidance_weight"]) == pytest.approx(0.0, abs=1e-6)
+        assert inputs["max_guidance_weight"] == np.float32(expected_guidance)
         assert inputs["prev_chunk_left_over"].shape == (1, ex.chunk_size, 3)
         assert not inputs["prev_chunk_left_over"].any()
 

@@ -98,6 +98,11 @@ step in the chunk; `false` leaves the denormalized output unchanged (for example
 passes a snapshot of the `state` array from the current inference request, taken before preprocessing.
 The resulting `action` chunk contains absolute targets and needs no conversion by the robot driver.
 
+For relative-action Real-Time Chunking (RTC), place `relative_rtc_prefix` **before** `normalize` and give it the
+same `relative_mask`. It subtracts the current raw `state` from `prev_chunk_left_over` on the selected channels.
+The normalizer then scales the re-anchored tail using the model's action statistics. The Runtime queue continues
+to store absolute targets, and RTC gives padded rows no guidance weight.
+
 ## Hardware
 
 ```yaml
